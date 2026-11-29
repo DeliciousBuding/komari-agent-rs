@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.8.0 (2026-11-29)
+
+- **GPU compatibility:** Reporting fractional GPU temperatures requires Komari server **>= 1.6.2**. Upgrade the server before enabling these reports. Whole-degree readings keep their existing integer encoding.
+- WebSSH can resume the same terminal session for up to five minutes after a transient disconnect. Heartbeats keep the connection alive while the 30-minute user-idle limit continues to apply.
+- Auto-discovery credentials are now bound to the server endpoint. Agents with an older unbound credential cache re-enroll on their next start.
+- Prevent duplicate execution when the same control event arrives over both transports. Serialize upload commits with chunk writes and bound directory listings during enumeration.
+- Correct network and filesystem metrics on macOS, adapter and traffic counters on Windows, and uptime collection from `HOST_PROC` on Linux. Custom DNS now validates responses against the queried peer, question and record owner.
+
 ## v0.7.0 (2026-10-22)
 
 ### Upstream compatibility
