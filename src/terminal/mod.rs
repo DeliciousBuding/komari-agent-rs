@@ -1,25 +1,33 @@
-// terminal/mod.rs — Feature-gated PTY / ConPTY stubs for interactive Web SSH.
+// terminal/mod.rs — Feature-gated PTY / ConPTY interactive WebSSH session engine.
 //
-// Enabled via `#[cfg(feature = "terminal")]`.  Excluded from the default
-// <600 KB core; adds ≈60 KB when compiled in.
+// Enabled via `#[cfg(feature = "terminal")]`. Excluded from the default core.
 //
-// References:
-//   - komari-agent-go/terminal/terminal.go (interface, WebSocket loop)
-//   - komari-agent-go/terminal/terminal_unix.go (PTY via posix_openpt/fork)
-//   - komari-agent-go/terminal/terminal_windows.go (ConPTY via CreatePseudoConsole)
-//   - docs/architecture.md (permissions and resource boundaries)
+// Aligns with Komari 1.6.2 / Go agent 1.6.20 + Snapshot control protocol:
+//   - Binary WS frames: raw PTY input/output in both directions.
+//   - Text WS frames with JSON `"type"`:
+//       * `"ready"`     — browser re-attached; clear detached retention timer
+//       * `"resize"`    — resize PTY (`cols`, `rows` checked against u16/i16)
+//       * `"input"`     — legacy JSON input frame; decoded via shared JSON parser
+//       * `"heartbeat"` — echo `{"type":"heartbeat","id":"<id>"}` for non-empty string id
+//       * `"abort"`     — browser disconnected; keep WS open and start fixed 5m retention deadline
+//       * `"terminate"` / `"close"` — terminal end state; close PTY and never reconnect
+//       * any other non-empty `"type"` — ignored for forward compatibility (never written to PTY)
+//   - Non-JSON text or JSON without non-empty `"type"`: written verbatim to PTY (legacy input).
+//   - Transport keepalive: active RFC 6455 Ping every 30s, 75s transport read deadline;
+//     keepalive frames refresh transport liveness but NOT the 30-minute user-idle timeout.
+//   - Fixed 5-minute retention window: across WS drops or repeated `abort`, the original
+//     PTY stays alive up to the fixed deadline so the same `request_id` reattaches to the
+//     same shell without extending the deadline.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::json::{decode_json_string, object_field};
 use crate::ws::{WsConnection, WsErr, WsMessage};
 
 // ── TerminalErr ─────────────────────────────────────────────────────────────
 
 /// Errors that can occur during terminal operations.
-///
-/// Some variants are only constructed on one platform (e.g. `Fork` on Unix);
-/// keep them for the cross-platform API surface.
 #[allow(dead_code)]
 #[derive(Debug)]
 pub enum TerminalErr {
@@ -67,8 +75,6 @@ impl std::error::Error for TerminalErr {}
 // ── Terminal trait ──────────────────────────────────────────────────────────
 
 /// Platform-agnostic terminal trait.
-///
-/// Implementors own the PTY / ConPTY handles and the child shell process.
 pub trait Terminal: Send {
     /// Read output from the terminal into `buf`.
     /// Returns the number of bytes read (0 means EOF).
@@ -85,6 +91,48 @@ pub trait Terminal: Send {
     fn close(&mut self) -> Result<(), TerminalErr>;
 }
 
+/// Minimal WS transport abstraction so the terminal copy loop and protocol
+/// state machine can be tested deterministically without real TLS sockets.
+trait TerminalWs {
+    fn set_poll_timeout(&self, timeout: Duration);
+    fn read_message(&mut self) -> Result<Option<WsMessage>, WsErr>;
+    fn send_text(&mut self, data: &[u8]) -> Result<(), WsErr>;
+    fn send_binary(&mut self, data: &[u8]) -> Result<(), WsErr>;
+    fn send_ping(&mut self) -> Result<(), WsErr>;
+    fn send_pong(&mut self, data: &[u8]) -> Result<(), WsErr>;
+    fn close(&mut self) -> Result<(), WsErr>;
+}
+
+impl TerminalWs for WsConnection {
+    fn set_poll_timeout(&self, timeout: Duration) {
+        let _ = self.get_ref().set_read_timeout(Some(timeout));
+    }
+
+    fn read_message(&mut self) -> Result<Option<WsMessage>, WsErr> {
+        WsConnection::read_message(self)
+    }
+
+    fn send_text(&mut self, data: &[u8]) -> Result<(), WsErr> {
+        WsConnection::send_text(self, data)
+    }
+
+    fn send_binary(&mut self, data: &[u8]) -> Result<(), WsErr> {
+        WsConnection::send_binary(self, data)
+    }
+
+    fn send_ping(&mut self) -> Result<(), WsErr> {
+        WsConnection::send_ping(self)
+    }
+
+    fn send_pong(&mut self, data: &[u8]) -> Result<(), WsErr> {
+        WsConnection::send_pong(self, data)
+    }
+
+    fn close(&mut self) -> Result<(), WsErr> {
+        WsConnection::close(self)
+    }
+}
+
 // ── Platform modules ────────────────────────────────────────────────────────
 
 #[cfg(target_family = "unix")]
@@ -97,194 +145,368 @@ mod windows;
 #[cfg(target_family = "windows")]
 use windows::WindowsTerminal;
 
-// ── Entry point ─────────────────────────────────────────────────────────────
+// ── Timings ─────────────────────────────────────────────────────────────────
 
 /// WebSocket read poll timeout during the terminal copy loop.
-///
-/// We are a sync single-threaded agent and cannot spawn a WS→PTY and PTY→WS
-/// reader pair in parallel, so we poll both directions by alternating: read
-/// the WebSocket with a short read timeout (non-blocking-ish), drain any PTY
-/// output, repeat.  50 ms keeps the loop responsive to keystrokes without
-/// busy-spinning.
 const WS_POLL_TIMEOUT: Duration = Duration::from_millis(50);
 
-/// Default blocking read timeout restored on the WS socket once the session
-/// ends, so the caller (which may reuse the dialer / connection) is not left
-/// with a 50 ms timeout.
+/// Default blocking read timeout restored on the WS socket once the session ends.
 const WS_RESTORE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Idle timeout for an interactive session with no WS input and no PTY output.
-/// Prevents abandoned browser tabs from holding a root shell forever.
+/// Idle timeout for an interactive session with no real user/PTY activity.
+/// Keepalives (WS Ping/Pong and JSON heartbeat) do NOT refresh this timer.
 const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Launch an interactive terminal session over an already-connected WebSocket.
-///
-/// `ws` — an established `WsConnection` (handshake complete) that the caller
-/// has upgraded into terminal mode.  The terminal owns this connection for the
-/// duration of the session and restores its read timeout on exit.
-///
-/// Spawns a platform PTY / ConPTY, then runs a single-threaded bidirectional
-/// copy loop between the WebSocket and the terminal, modelled on
-/// `komari-agent-go/terminal/terminal.go :: StartTerminal` but polled instead
-/// of goroutine-driven (this agent is sync, no async runtime).
-///
-/// Protocol (mirrors the Go agent):
-/// - WS text message → JSON `{"type":"input","input":"…"}` writes `input` to the
-///   PTY; JSON `{"type":"resize","cols":N,"rows":N}` resizes.
-/// - WS binary frame → written verbatim to the PTY.
-/// - WS close / EOF → session ends.
-/// - PTY output → sent as a WS binary frame.
-///
-/// Returns `Ok(())` on a clean close, or an error if either side fails.
-pub fn start_terminal(ws: &mut WsConnection) -> Result<(), TerminalErr> {
-    #[cfg(target_family = "unix")]
-    let mut term: Box<dyn Terminal> = Box::new(UnixTerminal::spawn("/bin/sh")?);
-    #[cfg(target_family = "windows")]
-    let mut term: Box<dyn Terminal> = Box::new(WindowsTerminal::spawn("cmd.exe")?);
+/// Fixed retention window for a detached/disconnected terminal session (matches
+/// Komari server & Go agent Snapshot `disconnectedRetention = 5m`).
+pub(crate) const DISCONNECTED_RETENTION: Duration = Duration::from_secs(5 * 60);
 
-    // Run the copy loop; `run_copy_loop` always restores the WS read timeout
-    // and closes the PTY before returning (even on error).
-    let result = run_copy_loop(ws, &mut *term);
+/// Active WS Ping interval on the terminal bridge.
+const TERMINAL_PING_INTERVAL: Duration = Duration::from_secs(30);
 
-    // Graceful shutdown: best-effort.  Close the PTY first (which the
-    // terminal's Drop would do anyway), then close the WS.  We intentionally
-    // keep this minimal relative to the Go agent's Ctrl+C×3 / Ctrl+D / "exit"
-    // dance: closing the PTY master ends the child session deterministically
-    // without sending shell-level signals that depend on the child's state.
-    let _ = term.close();
-    // Close the WS handshake (best-effort; ignore errors — we're tearing down).
-    let _ = ws.close();
+/// Transport liveness deadline: if no frame (data, Ping, or Pong) arrives for
+/// 75 seconds, treat the WS connection as half-open and detach for reconnect.
+const TERMINAL_READ_WAIT: Duration = Duration::from_secs(75);
 
-    result
+/// Canonical terminate control frame sent when refusing or ending a session.
+pub(crate) const TERMINATE_FRAME: &[u8] = br#"{"type":"terminate"}"#;
+
+#[derive(Clone, Copy)]
+struct SessionTimings {
+    poll_timeout: Duration,
+    idle_timeout: Duration,
+    retention: Duration,
+    ping_interval: Duration,
+    read_wait: Duration,
 }
 
-/// The bidirectional copy loop.
-///
-/// Polls the WebSocket (50 ms read timeout) and drains the PTY each
-/// iteration.  Exits when:
-///   - the WS yields `Close` or `Ok(None)` (clean EOF), or
-///   - a read returns a non-timeout error, or
-///   - sending a PTY→WS frame fails.
-///
-/// The PTY read is also non-blocking-ish: WS short timeout bounds the time
-/// between PTY drains, so PTY output is flushed at most every ~50 ms.  The PTY
-/// itself is read with a blocking call but returns quickly once the child
-/// produces output or the pipe closes.
-fn run_copy_loop(ws: &mut WsConnection, term: &mut dyn Terminal) -> Result<(), TerminalErr> {
-    // Tighten the read timeout for polling.  We restore it on every return path.
-    let _ = ws.get_ref().set_read_timeout(Some(WS_POLL_TIMEOUT));
-
-    let result = copy_loop_inner(ws, term);
-
-    let _ = ws.get_ref().set_read_timeout(Some(WS_RESTORE_TIMEOUT));
-    result
+impl Default for SessionTimings {
+    fn default() -> Self {
+        Self {
+            poll_timeout: WS_POLL_TIMEOUT,
+            idle_timeout: SESSION_IDLE_TIMEOUT,
+            retention: DISCONNECTED_RETENTION,
+            ping_interval: TERMINAL_PING_INTERVAL,
+            read_wait: TERMINAL_READ_WAIT,
+        }
+    }
 }
 
-/// Inner loop, separated so the timeout restore always runs exactly once.
-fn copy_loop_inner(ws: &mut WsConnection, term: &mut dyn Terminal) -> Result<(), TerminalErr> {
-    let mut pty_out = [0u8; 4096];
-    let mut last_activity = std::time::Instant::now();
+/// Outcome of running one WebSocket attachment against a live PTY.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttachOutcome {
+    /// Terminal end state (server `terminate`/`close`, PTY exited, idle
+    /// timeout, or retention window expired). Caller must close PTY and NOT reconnect.
+    Terminated,
+    /// Transport dropped/timed out while PTY is still alive. Caller may retain
+    /// the PTY and redial with the same `request_id` until `retention_deadline`.
+    Detached {
+        /// Fixed retention deadline (if already set before drop, preserved as-is).
+        retention_deadline: Instant,
+    },
+}
 
-    loop {
-        if last_activity.elapsed() >= SESSION_IDLE_TIMEOUT {
-            return Err(TerminalErr::WebSocket(format!(
-                "session idle for {}s — closing",
-                SESSION_IDLE_TIMEOUT.as_secs()
-            )));
+/// Persistent state of a single interactive terminal session (PTY + fixed
+/// retention deadline) owned by one worker thread for the lifetime of a `request_id`.
+pub(crate) struct TerminalSession {
+    term: Box<dyn Terminal>,
+    last_user_activity: Instant,
+    /// Set when the browser sent `abort` or the WS dropped; never extended by
+    /// repeated `abort` or reconnect failures. Cleared only when the browser
+    /// becomes active again (`ready`, `resize`, `heartbeat`, or input).
+    retention_deadline: Option<Instant>,
+    timings: SessionTimings,
+}
+
+impl TerminalSession {
+    /// Spawn a new platform PTY session.
+    pub(crate) fn spawn() -> Result<Self, TerminalErr> {
+        #[cfg(target_family = "unix")]
+        let term: Box<dyn Terminal> = Box::new(UnixTerminal::spawn("/bin/sh")?);
+        #[cfg(target_family = "windows")]
+        let term: Box<dyn Terminal> = Box::new(WindowsTerminal::spawn("cmd.exe")?);
+
+        Ok(Self::from_terminal(term, SessionTimings::default()))
+    }
+
+    fn from_terminal(term: Box<dyn Terminal>, timings: SessionTimings) -> Self {
+        Self {
+            term,
+            last_user_activity: Instant::now(),
+            retention_deadline: None,
+            timings,
         }
+    }
 
-        // ── WS → PTY (polled with the short timeout) ──────────────────────
-        match ws.read_message() {
-            Ok(Some(WsMessage::Text(data))) => {
-                last_activity = std::time::Instant::now();
-                handle_text_command(&data, term)?;
-            }
-            Ok(Some(WsMessage::Binary(data))) => {
-                last_activity = std::time::Instant::now();
-                write_all_to_pty(term, &data)?;
-            }
-            Ok(Some(WsMessage::Ping(payload))) => {
-                // RFC 6455: reply with a pong carrying the same payload.
-                // Do not refresh idle timer — keepalives alone shouldn't hold a shell open.
-                ws.send_pong(&payload)?;
-            }
-            Ok(Some(WsMessage::Pong(_))) => {
-                // Unsolicited pong — ignore.
-            }
-            Ok(Some(WsMessage::Close)) | Ok(None) => {
-                // Clean shutdown from the server side.
-                return Ok(());
-            }
-            Err(e) if is_ws_timeout(&e) => {
-                // No WS data this poll — fall through to drain the PTY.
-            }
-            Err(e) => {
-                return Err(TerminalErr::WebSocket(e.to_string()));
-            }
+    /// Current fixed retention deadline, if detached/aborted.
+    #[cfg(test)]
+    pub(crate) fn retention_deadline(&self) -> Option<Instant> {
+        self.retention_deadline
+    }
+
+    /// True if the session has exceeded either its 30-minute user-idle budget
+    /// or its fixed 5-minute detached retention deadline.
+    pub(crate) fn is_expired(&self) -> bool {
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_user_activity) >= self.timings.idle_timeout {
+            return true;
         }
+        self.retention_deadline.is_some_and(|d| now >= d)
+    }
 
-        // ── PTY → WS (drain whatever is available right now) ──────────────
-        // The PTY read is blocking; because the WS side just polled (or timed
-        // out within 50 ms), we bound the time the PTY can stall the loop by
-        // only reading once per iteration.  A 0-byte read (child exited / pipe
-        // closed) ends the session.
-        match term.read(&mut pty_out) {
-            Ok(0) => {
-                // PTY EOF: child process exited.
-                return Ok(());
-            }
-            Ok(n) => {
-                last_activity = std::time::Instant::now();
-                ws.send_binary(&pty_out[..n])?;
-            }
-            // PTYs surface non-blocking as an I/O error on some platforms;
-            // treat would-block as "no output this iteration" and continue.
-            Err(TerminalErr::Io(ref e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                // No PTY output ready; continue polling.
-            }
-            // A NotConnected / BrokenPipe means the child exited and the PTY
-            // master / ConPTY pipe is gone — end the session cleanly.
+    /// Drain any pending PTY output while detached so the child process does
+    /// not block on a full PTY buffer; returns `false` if the child exited.
+    pub(crate) fn poll_detached_alive(&mut self) -> bool {
+        if self.is_expired() {
+            return false;
+        }
+        let mut discard = [0u8; 4096];
+        match self.term.read(&mut discard) {
+            Ok(0) => false,
+            Ok(_) => true,
+            Err(TerminalErr::Io(ref e)) if e.kind() == std::io::ErrorKind::WouldBlock => true,
             Err(TerminalErr::Io(ref e))
                 if e.kind() == std::io::ErrorKind::NotConnected
                     || e.kind() == std::io::ErrorKind::BrokenPipe =>
             {
-                return Ok(());
+                false
             }
-            Err(e) => return Err(e),
+            Err(_) => false,
+        }
+    }
+
+    /// Attach a freshly connected WebSocket to this existing PTY.
+    pub(crate) fn attach(&mut self, ws: &mut WsConnection) -> Result<AttachOutcome, TerminalErr> {
+        self.attach_transport(ws)
+    }
+
+    fn attach_transport<W: TerminalWs>(
+        &mut self,
+        ws: &mut W,
+    ) -> Result<AttachOutcome, TerminalErr> {
+        ws.set_poll_timeout(self.timings.poll_timeout);
+        let result = self.copy_loop_inner(ws);
+        ws.set_poll_timeout(WS_RESTORE_TIMEOUT);
+        result
+    }
+
+    /// Explicitly close the underlying PTY.
+    pub(crate) fn close(&mut self) {
+        let _ = self.term.close();
+    }
+
+    fn start_retention(&mut self, now: Instant) -> Instant {
+        // Fixed retention deadline: never extend an already-running deadline.
+        *self
+            .retention_deadline
+            .get_or_insert_with(|| now + self.timings.retention)
+    }
+
+    fn clear_retention(&mut self) {
+        self.retention_deadline = None;
+    }
+
+    fn copy_loop_inner<W: TerminalWs>(&mut self, ws: &mut W) -> Result<AttachOutcome, TerminalErr> {
+        let mut pty_out = [0u8; 4096];
+        let mut last_transport_rx = Instant::now();
+        let mut last_ping_tx = Instant::now();
+
+        loop {
+            let now = Instant::now();
+            // 1. Check 30-minute user/PTY idle timeout (not refreshed by keepalives).
+            if now.saturating_duration_since(self.last_user_activity) >= self.timings.idle_timeout {
+                let _ = ws.send_text(TERMINATE_FRAME);
+                let _ = ws.close();
+                return Ok(AttachOutcome::Terminated);
+            }
+
+            // 2. Check fixed detached retention deadline (set by `abort` or prior drop).
+            if let Some(deadline) = self.retention_deadline
+                && now >= deadline
+            {
+                let _ = ws.send_text(TERMINATE_FRAME);
+                let _ = ws.close();
+                return Ok(AttachOutcome::Terminated);
+            }
+
+            // 3. Check 75s transport read liveness deadline (half-open detection).
+            if now.saturating_duration_since(last_transport_rx) >= self.timings.read_wait {
+                let deadline = self.start_retention(now);
+                let _ = ws.close();
+                return Ok(AttachOutcome::Detached {
+                    retention_deadline: deadline,
+                });
+            }
+
+            // 4. Send periodic 30s RFC 6455 Ping.
+            if now.saturating_duration_since(last_ping_tx) >= self.timings.ping_interval {
+                if ws.send_ping().is_err() {
+                    let deadline = self.start_retention(now);
+                    let _ = ws.close();
+                    return Ok(AttachOutcome::Detached {
+                        retention_deadline: deadline,
+                    });
+                }
+                last_ping_tx = now;
+            }
+
+            // ── WS → PTY (polled with short timeout) ────────────────────────
+            match ws.read_message() {
+                Ok(Some(WsMessage::Text(data))) => {
+                    last_transport_rx = Instant::now();
+                    match parse_terminal_message(&data) {
+                        ParsedFrame::Control(cmd) => match cmd {
+                            TerminalCommand::Ready => {
+                                // Browser reattached: cancel retention window.
+                                self.clear_retention();
+                            }
+                            TerminalCommand::Input(bytes) => {
+                                self.clear_retention();
+                                self.last_user_activity = Instant::now();
+                                if !bytes.is_empty() {
+                                    write_all_to_pty(&mut *self.term, &bytes)?;
+                                }
+                            }
+                            TerminalCommand::Resize { cols, rows } => {
+                                self.clear_retention();
+                                self.last_user_activity = Instant::now();
+                                if cols > 0 && rows > 0 {
+                                    let _ = self.term.resize(cols, rows);
+                                }
+                            }
+                            TerminalCommand::Heartbeat { id } => {
+                                // Application heartbeat confirms browser is attached,
+                                // so cancel retention — but do NOT refresh the 30-min
+                                // user-idle timeout.
+                                self.clear_retention();
+                                if !id.is_empty() {
+                                    let reply = build_heartbeat_reply(&id);
+                                    if ws.send_text(&reply).is_err() {
+                                        let deadline = self.start_retention(Instant::now());
+                                        let _ = ws.close();
+                                        return Ok(AttachOutcome::Detached {
+                                            retention_deadline: deadline,
+                                        });
+                                    }
+                                }
+                            }
+                            TerminalCommand::Abort => {
+                                // Browser disconnected: keep WS alive waiting for
+                                // recovery or server `terminate`, bounded by a fixed
+                                // 5-minute retention deadline.
+                                self.start_retention(Instant::now());
+                            }
+                            TerminalCommand::Terminate => {
+                                let _ = ws.close();
+                                return Ok(AttachOutcome::Terminated);
+                            }
+                            TerminalCommand::Unknown => {
+                                // Forward-compatible ignore: NEVER write to PTY.
+                            }
+                        },
+                        ParsedFrame::RawInput => {
+                            self.clear_retention();
+                            self.last_user_activity = Instant::now();
+                            write_all_to_pty(&mut *self.term, &data)?;
+                        }
+                    }
+                }
+                Ok(Some(WsMessage::Binary(data))) => {
+                    last_transport_rx = Instant::now();
+                    self.clear_retention();
+                    self.last_user_activity = Instant::now();
+                    write_all_to_pty(&mut *self.term, &data)?;
+                }
+                Ok(Some(WsMessage::Ping(payload))) => {
+                    last_transport_rx = Instant::now();
+                    if ws.send_pong(&payload).is_err() {
+                        let deadline = self.start_retention(Instant::now());
+                        let _ = ws.close();
+                        return Ok(AttachOutcome::Detached {
+                            retention_deadline: deadline,
+                        });
+                    }
+                }
+                Ok(Some(WsMessage::Pong(_))) => {
+                    last_transport_rx = Instant::now();
+                }
+                Ok(Some(WsMessage::Close)) | Ok(None) => {
+                    // Unexpected transport EOF/Close without `terminate`: detach
+                    // and retain the PTY within the fixed retention window.
+                    let deadline = self.start_retention(Instant::now());
+                    let _ = ws.close();
+                    return Ok(AttachOutcome::Detached {
+                        retention_deadline: deadline,
+                    });
+                }
+                Err(e) if is_ws_timeout(&e) => {
+                    // Normal poll tick — fall through to drain PTY.
+                }
+                Err(_) => {
+                    let deadline = self.start_retention(Instant::now());
+                    let _ = ws.close();
+                    return Ok(AttachOutcome::Detached {
+                        retention_deadline: deadline,
+                    });
+                }
+            }
+
+            // ── PTY → WS ────────────────────────────────────────────────────
+            match self.term.read(&mut pty_out) {
+                Ok(0) => {
+                    // PTY exited cleanly: notify peer with `terminate`.
+                    let _ = ws.send_text(TERMINATE_FRAME);
+                    let _ = ws.close();
+                    return Ok(AttachOutcome::Terminated);
+                }
+                Ok(n) => {
+                    self.last_user_activity = Instant::now();
+                    if ws.send_binary(&pty_out[..n]).is_err() {
+                        let deadline = self.start_retention(Instant::now());
+                        let _ = ws.close();
+                        return Ok(AttachOutcome::Detached {
+                            retention_deadline: deadline,
+                        });
+                    }
+                }
+                Err(TerminalErr::Io(ref e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(TerminalErr::Io(ref e))
+                    if e.kind() == std::io::ErrorKind::NotConnected
+                        || e.kind() == std::io::ErrorKind::BrokenPipe =>
+                {
+                    let _ = ws.send_text(TERMINATE_FRAME);
+                    let _ = ws.close();
+                    return Ok(AttachOutcome::Terminated);
+                }
+                Err(e) => {
+                    let _ = ws.send_text(TERMINATE_FRAME);
+                    let _ = ws.close();
+                    return Err(e);
+                }
+            }
         }
     }
 }
 
-/// Parse a WS text message as a terminal control command.
-///
-/// Recognises two JSON shapes (no serde — manual field extraction to keep the
-/// agent dependency-free):
-///   - `{"type":"input","input":"<bytes>"}`
-///   - `{"type":"resize","cols":<n>,"rows":<n>}`
-///
-/// Unknown / malformed text is written to the PTY verbatim, matching the Go
-/// agent's fallback (`term.Write(p)` when JSON unmarshal fails).
-fn handle_text_command(data: &[u8], term: &mut dyn Terminal) -> Result<(), TerminalErr> {
-    if let Some(cmd) = parse_terminal_message(data) {
-        match cmd {
-            TerminalCommand::Input(bytes) => {
-                if !bytes.is_empty() {
-                    write_all_to_pty(term, &bytes)?;
-                }
-            }
-            TerminalCommand::Resize { cols, rows } => {
-                if cols > 0 && rows > 0 {
-                    // Best-effort resize: a failure to resize should not kill
-                    // the interactive session.
-                    let _ = term.resize(cols, rows);
-                }
-            }
-        }
-        Ok(())
-    } else {
-        // Not a recognised command — write raw bytes to the PTY (Go parity).
-        write_all_to_pty(term, data)
+impl Drop for TerminalSession {
+    fn drop(&mut self) {
+        self.close();
     }
+}
+
+/// Send the canonical `{"type":"terminate"}` frame and close the WS.
+pub(crate) fn notify_terminate(ws: &mut WsConnection) {
+    let _ = ws.send_text(TERMINATE_FRAME);
+    let _ = ws.close();
+}
+
+/// Build `{"type":"heartbeat","id":"<escaped>"}`.
+fn build_heartbeat_reply(id: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(id.len() + 32);
+    out.extend_from_slice(b"{\"type\":\"heartbeat\",\"id\":");
+    crate::json::write_json_string(&mut out, id);
+    out.push(b'}');
+    out
 }
 
 /// Write `data` to the PTY, retrying on partial writes.
@@ -302,171 +524,84 @@ fn write_all_to_pty(term: &mut dyn Terminal, mut data: &[u8]) -> Result<(), Term
     Ok(())
 }
 
-/// Parsed terminal control message.
-enum TerminalCommand {
-    /// Raw input bytes to feed to the shell.
-    Input(Vec<u8>),
-    /// Window resize in character cells.
-    Resize { cols: u16, rows: u16 },
+// ── Control frame parser (uses shared strict JSON scanner) ──────────────────
+
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedFrame {
+    Control(TerminalCommand),
+    RawInput,
 }
 
-/// Minimal, allocation-light JSON field extractor for terminal control frames.
+#[derive(Debug, PartialEq, Eq)]
+enum TerminalCommand {
+    Ready,
+    Input(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+    Heartbeat { id: String },
+    Abort,
+    Terminate,
+    Unknown,
+}
+
+/// Parse a WS text message according to the Komari 1.6.2+ terminal control protocol.
 ///
-/// We only ever need `type`, `input`, `cols`, `rows` from two known shapes, so
-/// a hand-rolled scan is both smaller (no serde) and sufficient.  Returns
-/// `None` if the payload is not a JSON object we understand — the caller falls
-/// back to writing the raw bytes to the PTY.
-fn parse_terminal_message(data: &[u8]) -> Option<TerminalCommand> {
-    // Quick shape check: must be a JSON object.
-    let s = std::str::from_utf8(data).ok()?;
-    let s = s.trim();
-    if !s.starts_with('{') || !s.ends_with('}') {
-        return None;
+/// Mirrors Go `terminal/control.go:parseControl`:
+/// - Any valid JSON object carrying a non-empty string `"type"` is a control frame.
+/// - Non-JSON text or JSON objects without a non-empty string `"type"` fall back
+///   to `RawInput` (legacy plain-text PTY input).
+/// - Unknown non-empty `"type"` returns `Control(Unknown)` and is ignored (never
+///   written to the PTY).
+fn parse_terminal_message(data: &[u8]) -> ParsedFrame {
+    let Some(raw_type) = object_field(data, "type") else {
+        return ParsedFrame::RawInput;
+    };
+    let Some(kind) = decode_json_string(raw_type) else {
+        return ParsedFrame::RawInput;
+    };
+    if kind.is_empty() {
+        return ParsedFrame::RawInput;
     }
 
-    let kind = json_string_field(s, "type")?;
-    match kind.as_str() {
+    let cmd = match kind.as_str() {
+        "ready" => TerminalCommand::Ready,
         "input" => {
-            let input = json_string_field(s, "input").unwrap_or_default();
-            Some(TerminalCommand::Input(input.into_bytes()))
+            let input = object_field(data, "input")
+                .and_then(decode_json_string)
+                .unwrap_or_default();
+            TerminalCommand::Input(input.into_bytes())
         }
         "resize" => {
-            let cols = json_number_field(s, "cols")?;
-            let rows = json_number_field(s, "rows")?;
-            Some(TerminalCommand::Resize {
-                cols: cols as u16,
-                rows: rows as u16,
-            })
+            let cols = parse_dimension(object_field(data, "cols"));
+            let rows = parse_dimension(object_field(data, "rows"));
+            match (cols, rows) {
+                (Some(cols), Some(rows)) => TerminalCommand::Resize { cols, rows },
+                // Valid control frame with out-of-range/missing dimensions:
+                // ignore rather than dumping JSON into the shell.
+                _ => TerminalCommand::Unknown,
+            }
         }
-        _ => None,
-    }
+        "heartbeat" => {
+            let id = object_field(data, "id")
+                .and_then(decode_json_string)
+                .unwrap_or_default();
+            TerminalCommand::Heartbeat { id }
+        }
+        "abort" => TerminalCommand::Abort,
+        "terminate" | "close" => TerminalCommand::Terminate,
+        _ => TerminalCommand::Unknown,
+    };
+    ParsedFrame::Control(cmd)
 }
 
-/// Extract a JSON string field's value from `s` by key, without a full parser.
-///
-/// Looks for `"key"` followed by `:` and a string value.  Handles the small
-/// set of escapes we expect in terminal input (`\\`, `\"`, `\n`, `\r`, `\t`).
-/// Returns `None` if the field is absent or not a string.
-fn json_string_field(s: &str, key: &str) -> Option<String> {
-    // Build the needle `"key"` (quoted) so we match the JSON key, not a
-    // substring of a value.
-    let mut needle = String::with_capacity(key.len() + 2);
-    needle.push('"');
-    needle.push_str(key);
-    needle.push('"');
-
-    let mut rest = s;
-    // Find the key; skip past any earlier occurrence that is inside a value by
-    // a simple scan (good enough for our flat two-field objects).
-    loop {
-        let idx = rest.find(needle.as_str())?;
-        let after = &rest[idx + needle.len()..];
-        // Skip whitespace then expect ':'.
-        let after = after.trim_start();
-        if !after.starts_with(':') {
-            rest = &rest[idx + needle.len()..];
-            continue;
-        }
-        let value_start = after[1..].trim_start();
-        return parse_json_string(value_start);
-    }
-}
-
-/// Parse a JSON string literal at the start of `s`, returning its decoded value.
-///
-/// Operates on the validated-UTF-8 `&str`.  Because `s` is UTF-8, byte indices
-/// that fall on `"` / `\` (all ASCII) are always char boundaries, so indexing
-/// the byte slice between them yields a valid UTF-8 slice — even when it
-/// contains multi-byte characters.  We collect raw slices for normal bytes and
-/// only special-case backslash escapes.
-fn parse_json_string(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    if bytes.first()? != &b'"' {
-        return None;
-    }
-
-    let mut out = String::new();
-    let mut i = 1; // skip opening quote
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'"' {
-            return Some(out);
-        } else if c == b'\\' {
-            i += 1;
-            if i >= bytes.len() {
-                return None;
-            }
-            match bytes[i] {
-                b'"' => out.push('"'),
-                b'\\' => out.push('\\'),
-                b'/' => out.push('/'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'b' => out.push('\u{0008}'),
-                b'f' => out.push('\u{000C}'),
-                // `\uXXXX` — decode the BMP code point.
-                b'u' if i + 4 < bytes.len() => {
-                    let hex = std::str::from_utf8(&bytes[i + 1..i + 5]).ok()?;
-                    let cp = u32::from_str_radix(hex, 16).ok()?;
-                    if let Some(ch) = char::from_u32(cp) {
-                        out.push(ch);
-                    }
-                    i += 4;
-                }
-                _ => return None,
-            }
-            i += 1;
-        } else {
-            // Find the next ASCII special char (`"` or `\`) so we can copy the
-            // intervening bytes (which may include multi-byte UTF-8) as one
-            // slice rather than byte-by-byte.
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'"' && bytes[i] != b'\\' {
-                i += 1;
-            }
-            // `s` is validated UTF-8, and `start..i` excludes `"`/`\`, so this
-            // slice is a valid UTF-8 substring.
-            out.push_str(&s[start..i]);
-        }
-    }
-    None
-}
-
-/// Extract a JSON numeric field's value as `u64`.
-///
-/// Looks for `"key"` followed by `:` and an unsigned integer literal.
-fn json_number_field(s: &str, key: &str) -> Option<u64> {
-    let mut needle = String::with_capacity(key.len() + 2);
-    needle.push('"');
-    needle.push_str(key);
-    needle.push('"');
-
-    let mut rest = s;
-    loop {
-        let idx = rest.find(needle.as_str())?;
-        let after = &rest[idx + needle.len()..];
-        let after = after.trim_start();
-        if !after.starts_with(':') {
-            rest = &rest[idx + needle.len()..];
-            continue;
-        }
-        let value_start = after[1..].trim_start();
-        // Read consecutive ASCII digits.
-        let digits: String = value_start
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if digits.is_empty() {
-            return None;
-        }
-        return digits.parse::<u64>().ok();
-    }
+/// Parse a terminal dimension with checked `u16` conversion (no silent truncation).
+fn parse_dimension(raw: Option<&[u8]>) -> Option<u16> {
+    let raw = raw?;
+    let text = std::str::from_utf8(raw).ok()?;
+    let val: u64 = text.parse().ok()?;
+    u16::try_from(val).ok().filter(|&v| v > 0)
 }
 
 /// Detect WS read timeouts (mirrors server/reconnection.rs :: is_timeout).
-///
-/// A timeout is the normal "no data this poll" signal, not an error.
 fn is_ws_timeout(e: &WsErr) -> bool {
     matches!(e, WsErr::Io(s) if {
         let s = s.to_lowercase();
@@ -474,4 +609,345 @@ fn is_ws_timeout(e: &WsErr) -> bool {
             || s.contains("would block")
             || s.contains("temporarily unavailable")
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct MockPtyState {
+        written: Vec<u8>,
+        resizes: Vec<(u16, u16)>,
+        outputs: VecDeque<Result<Vec<u8>, io::ErrorKind>>,
+        closed: bool,
+    }
+
+    struct MockPty(Arc<Mutex<MockPtyState>>);
+
+    impl Terminal for MockPty {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, TerminalErr> {
+            let mut st = self.0.lock().unwrap();
+            match st.outputs.pop_front() {
+                Some(Ok(bytes)) => {
+                    let n = bytes.len().min(buf.len());
+                    buf[..n].copy_from_slice(&bytes[..n]);
+                    Ok(n)
+                }
+                Some(Err(kind)) => Err(TerminalErr::Io(io::Error::new(kind, "mock"))),
+                None => Err(TerminalErr::Io(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "empty",
+                ))),
+            }
+        }
+
+        fn write(&mut self, data: &[u8]) -> Result<usize, TerminalErr> {
+            let mut st = self.0.lock().unwrap();
+            st.written.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn resize(&mut self, cols: u16, rows: u16) -> Result<(), TerminalErr> {
+            self.0.lock().unwrap().resizes.push((cols, rows));
+            Ok(())
+        }
+
+        fn close(&mut self) -> Result<(), TerminalErr> {
+            self.0.lock().unwrap().closed = true;
+            Ok(())
+        }
+    }
+
+    struct MockWs {
+        incoming: VecDeque<Result<Option<WsMessage>, WsErr>>,
+        sent_text: Vec<String>,
+        sent_binary: Vec<Vec<u8>>,
+        sent_pings: usize,
+        sent_pongs: Vec<Vec<u8>>,
+        closed: bool,
+    }
+
+    impl MockWs {
+        fn new(incoming: Vec<Result<Option<WsMessage>, WsErr>>) -> Self {
+            Self {
+                incoming: incoming.into(),
+                sent_text: Vec::new(),
+                sent_binary: Vec::new(),
+                sent_pings: 0,
+                sent_pongs: Vec::new(),
+                closed: false,
+            }
+        }
+    }
+
+    impl TerminalWs for MockWs {
+        fn set_poll_timeout(&self, _timeout: Duration) {}
+
+        fn read_message(&mut self) -> Result<Option<WsMessage>, WsErr> {
+            match self.incoming.pop_front() {
+                Some(item) => item,
+                None => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    Err(WsErr::Io("timed out".into()))
+                }
+            }
+        }
+
+        fn send_text(&mut self, data: &[u8]) -> Result<(), WsErr> {
+            self.sent_text
+                .push(String::from_utf8_lossy(data).into_owned());
+            Ok(())
+        }
+
+        fn send_binary(&mut self, data: &[u8]) -> Result<(), WsErr> {
+            self.sent_binary.push(data.to_vec());
+            Ok(())
+        }
+
+        fn send_ping(&mut self) -> Result<(), WsErr> {
+            self.sent_pings += 1;
+            Ok(())
+        }
+
+        fn send_pong(&mut self, data: &[u8]) -> Result<(), WsErr> {
+            self.sent_pongs.push(data.to_vec());
+            Ok(())
+        }
+
+        fn close(&mut self) -> Result<(), WsErr> {
+            self.closed = true;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn parse_control_frames_unicode_and_checked_dimensions() {
+        // Direct UTF-8 emoji and surrogate-pair escape must both decode cleanly.
+        assert_eq!(
+            parse_terminal_message(r#"{"type":"input","input":"hi 😀\n"}"#.as_bytes()),
+            ParsedFrame::Control(TerminalCommand::Input("hi 😀\n".as_bytes().to_vec()))
+        );
+        let surrogate = concat!(
+            r#"{"type":"input","input":"hi "#,
+            r"\uD83D",
+            r"\uDE00",
+            r#"\n"}"#
+        );
+        assert_eq!(
+            parse_terminal_message(surrogate.as_bytes()),
+            ParsedFrame::Control(TerminalCommand::Input("hi 😀\n".as_bytes().to_vec()))
+        );
+        // Oversized dimensions must not silently wrap u16 (65537 -> 1).
+        assert_eq!(
+            parse_terminal_message(br#"{"type":"resize","cols":65537,"rows":24}"#),
+            ParsedFrame::Control(TerminalCommand::Unknown)
+        );
+        assert_eq!(
+            parse_terminal_message(br#"{"type":"resize","cols":120,"rows":40}"#),
+            ParsedFrame::Control(TerminalCommand::Resize {
+                cols: 120,
+                rows: 40
+            })
+        );
+        assert_eq!(
+            parse_terminal_message(br#"{"type":"heartbeat","id":"hb-1"}"#),
+            ParsedFrame::Control(TerminalCommand::Heartbeat { id: "hb-1".into() })
+        );
+        assert_eq!(
+            parse_terminal_message(br#"{"type":"heartbeat"}"#),
+            ParsedFrame::Control(TerminalCommand::Heartbeat { id: String::new() })
+        );
+        assert_eq!(
+            parse_terminal_message(br#"{"type":"abort"}"#),
+            ParsedFrame::Control(TerminalCommand::Abort)
+        );
+        assert_eq!(
+            parse_terminal_message(br#"{"type":"terminate"}"#),
+            ParsedFrame::Control(TerminalCommand::Terminate)
+        );
+        assert_eq!(
+            parse_terminal_message(br#"{"type":"close"}"#),
+            ParsedFrame::Control(TerminalCommand::Terminate)
+        );
+        assert_eq!(
+            parse_terminal_message(br#"{"type":"ready"}"#),
+            ParsedFrame::Control(TerminalCommand::Ready)
+        );
+        assert_eq!(
+            parse_terminal_message(br#"{"type":"future_control_v9","payload":123}"#),
+            ParsedFrame::Control(TerminalCommand::Unknown)
+        );
+        // Plain text and JSON without non-empty string type remain RawInput.
+        assert_eq!(parse_terminal_message(b"ls -la\n"), ParsedFrame::RawInput);
+        assert_eq!(
+            parse_terminal_message(br#"{"type":"","foo":"bar"}"#),
+            ParsedFrame::RawInput
+        );
+        assert_eq!(
+            parse_terminal_message(br#"{"foo":"bar"}"#),
+            ParsedFrame::RawInput
+        );
+    }
+
+    #[test]
+    fn control_frames_never_leak_to_pty_and_heartbeat_echoes_exact_id() {
+        let pty_state = Arc::new(Mutex::new(MockPtyState::default()));
+        let mut session = TerminalSession::from_terminal(
+            Box::new(MockPty(Arc::clone(&pty_state))),
+            SessionTimings::default(),
+        );
+        let mut ws = MockWs::new(vec![
+            Ok(Some(WsMessage::Text(
+                br#"{"type":"assigned","request_id":"r1"}"#.to_vec(),
+            ))),
+            Ok(Some(WsMessage::Text(br#"{"type":"ready"}"#.to_vec()))),
+            Ok(Some(WsMessage::Text(
+                br#"{"type":"heartbeat","id":"hb-\"42\""}"#.to_vec(),
+            ))),
+            Ok(Some(WsMessage::Text(br#"{"type":"heartbeat"}"#.to_vec()))),
+            Ok(Some(WsMessage::Text(
+                br#"{"type":"resize","cols":100,"rows":30}"#.to_vec(),
+            ))),
+            Ok(Some(WsMessage::Text(br#"{"type":"future_cmd"}"#.to_vec()))),
+            Ok(Some(WsMessage::Binary(b"echo hi\n".to_vec()))),
+            Ok(Some(WsMessage::Text(b"plain\n".to_vec()))),
+            Ok(Some(WsMessage::Text(br#"{"type":"terminate"}"#.to_vec()))),
+        ]);
+
+        let outcome = session.attach_transport(&mut ws).unwrap();
+        assert_eq!(outcome, AttachOutcome::Terminated);
+        let st = pty_state.lock().unwrap();
+        assert_eq!(st.written, b"echo hi\nplain\n");
+        assert_eq!(st.resizes, vec![(100, 30)]);
+        assert_eq!(
+            ws.sent_text,
+            vec![r#"{"type":"heartbeat","id":"hb-\"42\""}"#]
+        );
+        assert!(ws.closed);
+    }
+
+    #[test]
+    fn pty_exit_sends_terminate_and_ends_session() {
+        let pty_state = Arc::new(Mutex::new(MockPtyState::default()));
+        pty_state
+            .lock()
+            .unwrap()
+            .outputs
+            .push_back(Ok(b"bye".to_vec()));
+        pty_state.lock().unwrap().outputs.push_back(Ok(Vec::new())); // EOF
+        let mut session = TerminalSession::from_terminal(
+            Box::new(MockPty(Arc::clone(&pty_state))),
+            SessionTimings::default(),
+        );
+        let mut ws = MockWs::new(vec![
+            Err(WsErr::Io("timed out".into())),
+            Err(WsErr::Io("timed out".into())),
+        ]);
+
+        let outcome = session.attach_transport(&mut ws).unwrap();
+        assert_eq!(outcome, AttachOutcome::Terminated);
+        assert_eq!(ws.sent_binary, vec![b"bye".to_vec()]);
+        assert_eq!(ws.sent_text, vec![r#"{"type":"terminate"}"#]);
+    }
+
+    #[test]
+    fn repeated_abort_does_not_extend_fixed_retention_deadline_and_reattach_preserves_pty() {
+        let pty_state = Arc::new(Mutex::new(MockPtyState::default()));
+        let timings = SessionTimings {
+            poll_timeout: Duration::from_millis(5),
+            idle_timeout: Duration::from_secs(60),
+            retention: Duration::from_millis(120),
+            ping_interval: Duration::from_secs(30),
+            read_wait: Duration::from_secs(75),
+        };
+        let mut session =
+            TerminalSession::from_terminal(Box::new(MockPty(Arc::clone(&pty_state))), timings);
+
+        // First connection receives `abort`, then drops unexpectedly.
+        let mut ws1 = MockWs::new(vec![
+            Ok(Some(WsMessage::Text(br#"{"type":"abort"}"#.to_vec()))),
+            Ok(Some(WsMessage::Close)),
+        ]);
+        let first_deadline = match session.attach_transport(&mut ws1).unwrap() {
+            AttachOutcome::Detached { retention_deadline } => retention_deadline,
+            other => panic!("expected Detached, got {other:?}"),
+        };
+
+        // Reattach same PTY and send another `abort`: deadline must NOT move forward.
+        std::thread::sleep(Duration::from_millis(30));
+        let mut ws2 = MockWs::new(vec![
+            Ok(Some(WsMessage::Text(br#"{"type":"abort"}"#.to_vec()))),
+            Ok(Some(WsMessage::Close)),
+        ]);
+        let second_deadline = match session.attach_transport(&mut ws2).unwrap() {
+            AttachOutcome::Detached { retention_deadline } => retention_deadline,
+            other => panic!("expected Detached, got {other:?}"),
+        };
+        assert_eq!(first_deadline, second_deadline);
+
+        // Third connection recovers with `ready`, clearing retention, then writes to SAME PTY.
+        let mut ws3 = MockWs::new(vec![
+            Ok(Some(WsMessage::Text(br#"{"type":"ready"}"#.to_vec()))),
+            Ok(Some(WsMessage::Binary(b"still-same-shell\n".to_vec()))),
+            Ok(Some(WsMessage::Text(br#"{"type":"close"}"#.to_vec()))),
+        ]);
+        assert_eq!(
+            session.attach_transport(&mut ws3).unwrap(),
+            AttachOutcome::Terminated
+        );
+        assert!(session.retention_deadline().is_none());
+        assert_eq!(pty_state.lock().unwrap().written, b"still-same-shell\n");
+    }
+
+    #[test]
+    fn keepalives_cannot_bypass_user_idle_timeout() {
+        let pty_state = Arc::new(Mutex::new(MockPtyState::default()));
+        let timings = SessionTimings {
+            poll_timeout: Duration::from_millis(5),
+            idle_timeout: Duration::from_millis(50),
+            retention: Duration::from_secs(5),
+            ping_interval: Duration::from_millis(10),
+            read_wait: Duration::from_secs(5),
+        };
+        let mut session =
+            TerminalSession::from_terminal(Box::new(MockPty(Arc::clone(&pty_state))), timings);
+        let mut incoming = Vec::new();
+        for i in 0..30 {
+            incoming.push(Ok(Some(WsMessage::Ping(vec![i]))));
+            incoming.push(Ok(Some(WsMessage::Text(
+                format!(r#"{{"type":"heartbeat","id":"h{i}"}}"#).into_bytes(),
+            ))));
+        }
+        let mut ws = MockWs::new(incoming);
+        // Pace incoming messages slightly past idle_timeout by sleeping before attach.
+        std::thread::sleep(Duration::from_millis(60));
+        let outcome = session.attach_transport(&mut ws).unwrap();
+        assert_eq!(outcome, AttachOutcome::Terminated);
+        assert_eq!(
+            ws.sent_text.last().map(String::as_str),
+            Some(r#"{"type":"terminate"}"#)
+        );
+    }
+
+    #[test]
+    fn transport_read_wait_triggers_half_open_detach() {
+        let pty_state = Arc::new(Mutex::new(MockPtyState::default()));
+        let timings = SessionTimings {
+            poll_timeout: Duration::from_millis(5),
+            idle_timeout: Duration::from_secs(60),
+            retention: Duration::from_secs(60),
+            ping_interval: Duration::from_millis(10),
+            read_wait: Duration::from_millis(35),
+        };
+        let mut session =
+            TerminalSession::from_terminal(Box::new(MockPty(Arc::clone(&pty_state))), timings);
+        let mut ws = MockWs::new(vec![]);
+        let outcome = session.attach_transport(&mut ws).unwrap();
+        assert!(matches!(outcome, AttachOutcome::Detached { .. }));
+        assert!(ws.sent_pings >= 1);
+    }
 }

@@ -2,7 +2,6 @@
 //!
 //! - [`ScratchArena`] — 64 KB bump allocator, cursor-reset each tick
 //! - [`SmallVec`] — inline storage for up to N elements; no heap fallback
-//! - [`fill_slice`] — bulk slice fill for resetting sampling buffers
 //!
 //! # Design invariants
 //! - No heap allocation in `new`, `push`, `reset`, `alloc_str`, or `alloc_bytes`.
@@ -10,9 +9,9 @@
 //! - Single-threaded (no `Sync` / interior mutability needed).
 //!
 //! The arena exposes a complete allocation primitive surface (`alloc_str`,
-//! `offset`, `fill_slice`, ...). Not every method is exercised by the live
-//! monitor yet; they are part of the documented zero-alloc API. Allow
-//! dead_code for the unused-but-documented primitives.
+//! `offset`, ...). Not every method is exercised by the live monitor yet;
+//! they are part of the documented zero-alloc API. Allow dead_code for the
+//! unused-but-documented primitives.
 #![allow(dead_code)]
 
 use std::mem::MaybeUninit;
@@ -260,19 +259,6 @@ impl<T: Debug, const N: usize> Debug for SmallVec<T, N> {
     }
 }
 
-// ── fill_slice ──────────────────────────────────────────────────────────────
-
-/// Fill every element of a mutable slice with the given value.
-///
-/// Used to reset per-tick sampling buffers (e.g. zeroing a `[f64; 3]`
-/// load-average accumulator before re-reading `/proc/loadavg`).
-#[inline]
-pub fn fill_slice<T: Copy>(slice: &mut [T], value: T) {
-    // `slice::fill` is available since Rust 1.83 and compiles to
-    // `memset` / `rep stos` on x86_64.
-    slice.fill(value);
-}
-
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -458,28 +444,5 @@ mod tests {
         v.push("b".to_string()).unwrap();
         assert_eq!(v.len(), 2);
         // Drop runs here — elements are properly destroyed.
-    }
-
-    // ── fill_slice ──────────────────────────────────────────────────────
-
-    #[test]
-    fn fill_slice_zeros_u64() {
-        let mut buf = [42u64; 8];
-        fill_slice(&mut buf, 0);
-        assert_eq!(buf, [0u64; 8]);
-    }
-
-    #[test]
-    fn fill_slice_partial() {
-        let mut buf = [1u8, 2, 3, 4, 5];
-        fill_slice(&mut buf[1..4], 0);
-        assert_eq!(buf, [1, 0, 0, 0, 5]);
-    }
-
-    #[test]
-    fn fill_slice_empty_noop() {
-        let mut buf: [i32; 0] = [];
-        fill_slice(&mut buf, 99);
-        // Just checking this compiles and doesn't panic.
     }
 }

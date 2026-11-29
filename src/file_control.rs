@@ -63,6 +63,9 @@ struct UploadState {
     chunk_count: u64,
     received: HashSet<u64>,
     canceled: Arc<AtomicBool>,
+    /// Serializes staging writes and final commit/rename for this upload so a
+    /// duplicate chunk retry can never write to the published inode after commit.
+    io_lock: Arc<Mutex<()>>,
     updated_at: Instant,
 }
 
@@ -76,7 +79,15 @@ fn canceled_uploads() -> &'static Mutex<HashMap<String, Instant>> {
     CANCELED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn spawn(config: &Config, dial: &Dialer, tls: &Arc<rustls::ClientConfig>, event: &[u8]) {
+/// Dispatch an `agent.file` event to a bounded background worker.
+/// Returns `true` if a worker accepted the event, `false` if the worker pool
+/// is saturated (or spawning failed) so the caller can defer ack/dedup.
+pub fn spawn(
+    config: &Config,
+    dial: &Dialer,
+    tls: &Arc<rustls::ClientConfig>,
+    event: &[u8],
+) -> bool {
     if ACTIVE_WORKERS
         .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
             (active < MAX_WORKERS).then_some(active + 1)
@@ -84,7 +95,7 @@ pub fn spawn(config: &Config, dial: &Dialer, tls: &Arc<rustls::ClientConfig>, ev
         .is_err()
     {
         eprintln!("[komari] WARN: file-control worker limit reached");
-        return;
+        return false;
     }
     let config = config.clone();
     let dial = dial.clone();
@@ -105,7 +116,9 @@ pub fn spawn(config: &Config, dial: &Dialer, tls: &Arc<rustls::ClientConfig>, ev
     {
         ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
         eprintln!("[komari] WARN: failed to spawn file-control worker: {error}");
+        return false;
     }
+    true
 }
 
 fn handle(config: &Config, dial: &Dialer, tls: &Arc<rustls::ClientConfig>, event: &[u8]) {
@@ -332,13 +345,24 @@ fn list(path: String) -> Result<Vec<u8>, FileErr> {
     #[cfg(windows)]
     if path.trim() == "/" {
         let mut entries = Vec::new();
+        let mut total_bytes = 2usize; // "[]"
         for native in windows_drives() {
-            entries.push(describe(&native)?);
+            let desc = describe(&native)?;
+            total_bytes = total_bytes
+                .saturating_add(desc.len())
+                .saturating_add(usize::from(!entries.is_empty()));
+            if total_bytes > MAX_CONTROL_JSON {
+                return Err(FileErr::Invalid("file operation result exceeds 1 MiB"));
+            }
+            entries.push(desc);
         }
         return Ok(json_array(entries));
     }
     let path = resolve_path(&path);
     let mut entries = Vec::new();
+    // Reserve space for the JSON array brackets and JSON-RPC result envelope
+    // overhead before allocating unbounded directory descriptions in memory.
+    let mut total_bytes = 2usize; // "[]"
     for entry in fs::read_dir(path)? {
         let Ok(entry) = entry else {
             continue;
@@ -347,6 +371,12 @@ fn list(path: String) -> Result<Vec<u8>, FileErr> {
         let Ok(description) = describe(&entry.path()) else {
             continue;
         };
+        total_bytes = total_bytes
+            .saturating_add(description.len())
+            .saturating_add(usize::from(!entries.is_empty()));
+        if total_bytes > MAX_CONTROL_JSON {
+            return Err(FileErr::Invalid("file operation result exceeds 1 MiB"));
+        }
         entries.push((
             !is_dir,
             entry.file_name().to_string_lossy().to_lowercase(),
@@ -601,8 +631,8 @@ fn create_empty(path: &Path) -> Result<Vec<u8>, FileErr> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let stage = stage_path(path, "empty");
-    let mut cleanup = RemoveOnDrop::new(stage.clone());
+    let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let stage = stage_path(path, &format!("empty-{seq}"));
     let prior_permissions = match fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() => {
             return Err(FileErr::Invalid("cannot replace a directory with a file"));
@@ -620,7 +650,10 @@ fn create_empty(path: &Path) -> Result<Vec<u8>, FileErr> {
             options.mode(0o644);
         }
     }
+    // Arm the cleanup guard ONLY after `create_new` succeeds so a collision or
+    // failed open can never delete an unrelated pre-existing file.
     let file = options.open(&stage)?;
+    let mut cleanup = RemoveOnDrop::new(stage.clone());
     if let Some(permissions) = prior_permissions {
         file.set_permissions(permissions)?;
     }
@@ -1138,7 +1171,7 @@ fn upload_stream(
     if upload_is_canceled(&id)? {
         return Err(FileErr::Invalid("upload session was cancelled"));
     }
-    let (stage, canceled) = {
+    let (stage, canceled, io_lock, already_received) = {
         let mut map = uploads()
             .lock()
             .map_err(|_| FileErr::Invalid("upload state unavailable"))?;
@@ -1152,7 +1185,12 @@ fn upload_stream(
                 return Err(FileErr::Invalid("upload session metadata changed"));
             }
             state.updated_at = Instant::now();
-            (state.stage.clone(), Arc::clone(&state.canceled))
+            (
+                state.stage.clone(),
+                Arc::clone(&state.canceled),
+                Arc::clone(&state.io_lock),
+                state.received.contains(&index),
+            )
         } else {
             if index != 0 {
                 return Err(FileErr::Invalid("unknown upload session"));
@@ -1180,6 +1218,7 @@ fn upload_stream(
             stage_file.sync_all()?;
             drop(stage_file);
             let canceled = Arc::new(AtomicBool::new(false));
+            let io_lock = Arc::new(Mutex::new(()));
             map.insert(
                 id.clone(),
                 UploadState {
@@ -1190,12 +1229,21 @@ fn upload_stream(
                     chunk_count: count,
                     received: HashSet::new(),
                     canceled: Arc::clone(&canceled),
+                    io_lock: Arc::clone(&io_lock),
                     updated_at: Instant::now(),
                 },
             );
-            (stage, canceled)
+            (stage, canceled, io_lock, false)
         }
     };
+    if already_received {
+        return Ok(format!(
+            "{{\"received\":{},\"offset\":{}}}",
+            expected,
+            offset + expected
+        )
+        .into_bytes());
+    }
     if upload_is_canceled(&id)? {
         canceled.store(true, Ordering::Release);
         let mut map = uploads()
@@ -1247,8 +1295,47 @@ fn upload_stream(
     }
     received.received.sync_all()?;
     drop(received);
-    let mut file = OpenOptions::new().write(true).open(&stage)?;
-    let mut received = File::open(&chunk_stage)?;
+    merge_upload_chunk(&id, &stage, &io_lock, &chunk_stage, index, offset, expected)?;
+    fs::remove_file(&chunk_stage)?;
+    cleanup.disarm();
+    Ok(format!(
+        "{{\"received\":{},\"offset\":{}}}",
+        expected,
+        offset + expected
+    )
+    .into_bytes())
+}
+
+/// Merge a verified chunk file into the upload staging file while holding the
+/// per-session I/O lock so concurrent commits or duplicate retries can never
+/// race or mutate an already-committed target inode.
+fn merge_upload_chunk(
+    id: &str,
+    stage: &Path,
+    io_lock: &Mutex<()>,
+    chunk_stage: &Path,
+    index: u64,
+    offset: u64,
+    expected: u64,
+) -> Result<(), FileErr> {
+    let _io_guard = io_lock
+        .lock()
+        .map_err(|_| FileErr::Invalid("upload state unavailable"))?;
+    {
+        let map = uploads()
+            .lock()
+            .map_err(|_| FileErr::Invalid("upload state unavailable"))?;
+        let state = map
+            .get(id)
+            .ok_or(FileErr::Invalid("upload session was cancelled"))?;
+        if state.received.contains(&index) {
+            // Chunk already merged by an earlier delivery; treat retry as
+            // idempotent without touching the staging file again.
+            return Ok(());
+        }
+    }
+    let mut file = OpenOptions::new().write(true).open(stage)?;
+    let mut received = File::open(chunk_stage)?;
     file.seek(SeekFrom::Start(offset))?;
     let written = io::copy(&mut received, &mut file)?;
     if written != expected {
@@ -1257,23 +1344,15 @@ fn upload_stream(
     file.sync_data()?;
     drop(file);
     drop(received);
-    fs::remove_file(&chunk_stage)?;
-    cleanup.disarm();
     let mut map = uploads()
         .lock()
         .map_err(|_| FileErr::Invalid("upload state unavailable"))?;
-    let state = map.get_mut(&id).ok_or_else(|| {
-        let _ = fs::remove_file(&stage);
-        FileErr::Invalid("upload session was cancelled")
-    })?;
+    let state = map
+        .get_mut(id)
+        .ok_or(FileErr::Invalid("upload session was cancelled"))?;
     state.received.insert(index);
     state.updated_at = Instant::now();
-    Ok(format!(
-        "{{\"received\":{},\"offset\":{}}}",
-        written,
-        offset + expected
-    )
-    .into_bytes())
+    Ok(())
 }
 
 fn upload_commit(args: &[u8]) -> Result<Vec<u8>, FileErr> {
@@ -1281,6 +1360,20 @@ fn upload_commit(args: &[u8]) -> Result<Vec<u8>, FileErr> {
     if !valid_upload_id(&id) {
         return Err(FileErr::Invalid("invalid upload_id"));
     }
+    let io_lock = {
+        let mut map = uploads()
+            .lock()
+            .map_err(|_| FileErr::Invalid("upload state unavailable"))?;
+        prune_uploads(&mut map);
+        Arc::clone(
+            &map.get(&id)
+                .ok_or(FileErr::Invalid("unknown upload session"))?
+                .io_lock,
+        )
+    };
+    let _io_guard = io_lock
+        .lock()
+        .map_err(|_| FileErr::Invalid("upload state unavailable"))?;
     let mut map = uploads()
         .lock()
         .map_err(|_| FileErr::Invalid("upload state unavailable"))?;
@@ -1838,6 +1931,7 @@ mod tests {
                 chunk_count: 1,
                 received: HashSet::new(),
                 canceled: Arc::new(AtomicBool::new(false)),
+                io_lock: Arc::new(Mutex::new(())),
                 updated_at: Instant::now(),
             },
         );
@@ -1884,6 +1978,7 @@ mod tests {
                 chunk_count: 1,
                 received: HashSet::new(),
                 canceled: Arc::clone(&canceled),
+                io_lock: Arc::new(Mutex::new(())),
                 updated_at: Instant::now() - UPLOAD_IDLE_TIMEOUT,
             },
         )]);
@@ -1922,6 +2017,7 @@ mod tests {
                 chunk_count: 1,
                 received: HashSet::from([0]),
                 canceled: Arc::new(AtomicBool::new(false)),
+                io_lock: Arc::new(Mutex::new(())),
                 updated_at: Instant::now(),
             },
         );
@@ -2016,5 +2112,77 @@ mod tests {
             decode_json_string(crate::json::object_field(&p, "uuid").unwrap()).as_deref(),
             Some("u\"")
         );
+    }
+
+    #[test]
+    fn duplicate_chunk_merge_cannot_overwrite_after_commit() {
+        let root = std::env::temp_dir().join(format!(
+            "komari-upload-race-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("target.bin");
+        let stage = root.join("stage.bin");
+        let chunk_good = root.join("chunk-good.bin");
+        let chunk_retry = root.join("chunk-retry.bin");
+        fs::write(&stage, b"").unwrap();
+        fs::write(&chunk_good, b"AAAAAAA").unwrap();
+        fs::write(&chunk_retry, b"BBBBBBB").unwrap();
+
+        let id = format!("race-{}", std::process::id());
+        let io_lock = Arc::new(Mutex::new(()));
+        uploads().lock().unwrap().insert(
+            id.clone(),
+            UploadState {
+                target: target.clone(),
+                stage: stage.clone(),
+                total: 7,
+                chunk_size: 7,
+                chunk_count: 1,
+                received: HashSet::new(),
+                canceled: Arc::new(AtomicBool::new(false)),
+                io_lock: Arc::clone(&io_lock),
+                updated_at: Instant::now(),
+            },
+        );
+
+        // First chunk merges cleanly.
+        merge_upload_chunk(&id, &stage, &io_lock, &chunk_good, 0, 0, 7).unwrap();
+        // Duplicate chunk 0 retry before commit is an idempotent no-op (does NOT overwrite).
+        merge_upload_chunk(&id, &stage, &io_lock, &chunk_retry, 0, 0, 7).unwrap();
+
+        // Commit publishes the original chunk content.
+        let mut args = b"{\"upload_id\":".to_vec();
+        crate::json::write_json_string(&mut args, &id);
+        args.extend_from_slice(b",\"path\":");
+        crate::json::write_json_string(&mut args, &target.to_string_lossy());
+        args.extend_from_slice(b",\"total_size\":7,\"chunk_size\":7,\"chunk_count\":1}");
+        upload_commit(&args).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"AAAAAAA");
+
+        // Late chunk merge after commit must be rejected and leave target untouched.
+        assert!(merge_upload_chunk(&id, &stage, &io_lock, &chunk_retry, 0, 0, 7).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"AAAAAAA");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn list_enforces_budget_during_enumeration() {
+        let root = std::env::temp_dir().join(format!(
+            "komari-list-budget-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..3 {
+            fs::write(root.join(format!("f{i}.txt")), b"x").unwrap();
+        }
+        let listing = list(root.to_string_lossy().into_owned()).unwrap();
+        assert!(listing.len() < MAX_CONTROL_JSON);
+        let _ = fs::remove_dir_all(root);
     }
 }

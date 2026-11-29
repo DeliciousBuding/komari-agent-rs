@@ -46,6 +46,7 @@ const CPU_STATE_MAX: usize = 4;
 
 unsafe extern "C" {
     fn mach_host_self() -> MachPort;
+    static mach_task_self_: MachPort;
     fn host_processor_info(
         host: MachPort,
         flavor: i32,
@@ -149,20 +150,25 @@ pub fn collect_cpu<'a>(
     let usage = if kr == 0 && !cpu_info.is_null() && cpu_count > 0 {
         // cpu_info layout per processor: [CPU_STATE_USER, CPU_STATE_SYSTEM,
         // CPU_STATE_IDLE, CPU_STATE_NICE]
-        let slots = cpu_count as usize * CPU_STATE_MAX;
+        let slots = (cpu_count as usize)
+            .saturating_mul(CPU_STATE_MAX)
+            .min(info_count as usize);
         let slice = unsafe { std::slice::from_raw_parts(cpu_info, slots) };
 
         let mut total_ticks: u64 = 0;
         let mut idle_ticks: u64 = 0;
-        for i in 0..cpu_count as usize {
-            let base = i * CPU_STATE_MAX;
+        for chunk in slice.chunks_exact(CPU_STATE_MAX) {
             // USER + SYSTEM + IDLE + NICE
-            let user = slice[base] as u64;
-            let sys = slice[base + 1] as u64;
-            let idle = slice[base + 2] as u64;
-            let nice = slice[base + 3] as u64;
-            total_ticks += user + sys + idle + nice;
-            idle_ticks += idle;
+            let user = chunk[0] as u32 as u64;
+            let sys = chunk[1] as u32 as u64;
+            let idle = chunk[2] as u32 as u64;
+            let nice = chunk[3] as u32 as u64;
+            total_ticks = total_ticks
+                .saturating_add(user)
+                .saturating_add(sys)
+                .saturating_add(idle)
+                .saturating_add(nice);
+            idle_ticks = idle_ticks.saturating_add(idle);
         }
 
         let u = usage_from_ticks(prev.total, prev.idle, total_ticks, idle_ticks);
@@ -170,26 +176,28 @@ pub fn collect_cpu<'a>(
         prev.total = total_ticks;
         prev.idle = idle_ticks;
 
-        // Free the processor info array
-        unsafe {
+        // Free the processor info array from the current task's address space.
+        let dealloc_kr = unsafe {
             vm_deallocate(
-                mach_host_self(),
+                mach_task_self_,
                 cpu_info as usize,
-                (slots as u64) * std::mem::size_of::<IntegerT>() as u64,
-            );
-        }
+                (info_count as u64).saturating_mul(std::mem::size_of::<IntegerT>() as u64),
+            )
+        };
+        debug_assert_eq!(dealloc_kr, 0);
 
         u
     } else {
-        // Even on error, don't leave stale data
-        if !cpu_info.is_null() {
-            unsafe {
+        // Even on error, release any Mach-allocated buffer using the task port.
+        if !cpu_info.is_null() && info_count > 0 {
+            let dealloc_kr = unsafe {
                 vm_deallocate(
-                    mach_host_self(),
+                    mach_task_self_,
                     cpu_info as usize,
-                    (info_count as u64) * std::mem::size_of::<IntegerT>() as u64,
-                );
-            }
+                    (info_count as u64).saturating_mul(std::mem::size_of::<IntegerT>() as u64),
+                )
+            };
+            debug_assert_eq!(dealloc_kr, 0);
         }
         0.0
     };

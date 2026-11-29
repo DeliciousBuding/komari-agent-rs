@@ -582,6 +582,15 @@ impl<'a> JsonBuf<'a> {
         push_f64_one_decimal(self, value)
     }
 
+    /// Write `"field_name":<number>` preserving full precision for non-integer
+    /// floats while encoding exact integers without a trailing `.0`.
+    /// Non-finite values are rendered as `0`.
+    pub fn f64_precise_field(&mut self, field: Field, value: f64) -> Result<(), JsonErr> {
+        self.write_field_prefix(field)?;
+        self.clear_comma();
+        push_f64_precise(self, value)
+    }
+
     /// Write `"field_name":true` or `"field_name":false`.
     pub fn bool_field(&mut self, field: Field, value: bool) -> Result<(), JsonErr> {
         self.write_field_prefix(field)?;
@@ -736,6 +745,31 @@ pub fn push_f64_one_decimal(buf: &mut JsonBuf, n: f64) -> Result<(), JsonErr> {
     buf.push_byte(b'0' + dec_digit.min(9))
 }
 
+/// Push a finite `f64` preserving full decimal precision (e.g. `42.125`), while
+/// emitting exact integers without `.0` (e.g. `42`) so older integer-only
+/// receivers continue to accept integer readings. Non-finite values emit `0`.
+pub fn push_f64_precise(buf: &mut JsonBuf, n: f64) -> Result<(), JsonErr> {
+    buf.comma()?;
+    if !n.is_finite() {
+        return buf.push_byte(b'0');
+    }
+    let normalized = if n == 0.0 { 0.0 } else { n };
+    if normalized.fract() == 0.0
+        && normalized >= 0.0
+        && normalized <= (u64::MAX as f64)
+        && (normalized as u64) as f64 == normalized
+    {
+        return push_u64_raw(buf, normalized as u64);
+    }
+    let mut tmp = [0u8; 32];
+    let mut cursor = std::io::Cursor::new(&mut tmp[..]);
+    if std::io::Write::write_fmt(&mut cursor, format_args!("{normalized}")).is_err() {
+        return Err(JsonErr);
+    }
+    let written = cursor.position() as usize;
+    buf.push_bytes(&tmp[..written])
+}
+
 // ---------------------------------------------------------------------------
 // Internal raw-push helpers (no comma, no escaping — for use inside the
 // formatted-value functions that already handled the comma).
@@ -885,5 +919,63 @@ mod scanner_regressions {
             assert!(!is_valid_object(raw.as_bytes()));
         }
         assert!(is_valid_object(b" \t\r\n{\"ok\": true}\r\n"));
+    }
+
+    #[test]
+    fn f64_precise_preserves_decimals_and_keeps_integers_integral() {
+        let cases: &[(f64, &str)] = &[
+            (0.0, "0"),
+            (-0.0, "0"),
+            (42.0, "42"),
+            (42.5, "42.5"),
+            (42.125, "42.125"),
+            (63.75, "63.75"),
+            (f64::NAN, "0"),
+            (f64::INFINITY, "0"),
+            (f64::NEG_INFINITY, "0"),
+        ];
+        for &(val, expected) in cases {
+            let mut buf = [0u8; 64];
+            let mut j = JsonBuf::new(&mut buf);
+            j.begin_obj().unwrap();
+            j.f64_precise_field(Field::Temperature, val).unwrap();
+            j.end_obj().unwrap();
+            let rendered = std::str::from_utf8(j.finish()).unwrap();
+            assert_eq!(rendered, format!(r#"{{"temperature":{expected}}}"#));
+        }
+    }
+
+    #[test]
+    fn deterministic_fuzz_json_scanner_never_panics() {
+        // Deterministic LCG PRNG driving malformed/adversarial byte sequences
+        // through object_field, is_valid_object, decode_json_string, skip_value.
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        let alphabet: &[u8] = b"\"\\{}[],:0123456789-+.eEtruefalsn\n\r\t\x00\x1fuD800\xff\xfe ";
+        for case in 0..400usize {
+            let len = (case % 96) + 1;
+            let mut buf = Vec::with_capacity(len);
+            for _ in 0..len {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let idx = ((seed >> 33) as usize) % alphabet.len();
+                buf.push(alphabet[idx]);
+            }
+            let _ = is_valid_object(&buf);
+            let _ = object_field(&buf, "key");
+            let _ = decode_json_string(&buf);
+            let _ = skip_value(&buf, 0);
+        }
+        // Deep nesting beyond 32 levels must be rejected cleanly without stack overflow.
+        let mut deep = Vec::new();
+        for _ in 0..40 {
+            deep.extend_from_slice(b"{\"a\":");
+        }
+        deep.push(b'1');
+        for _ in 0..40 {
+            deep.push(b'}');
+        }
+        assert!(!is_valid_object(&deep));
+        assert!(object_field(&deep, "a").is_none());
     }
 }

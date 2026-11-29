@@ -214,7 +214,7 @@ fn detect_nvidia_smi_csv() -> Result<SmallVec<GpuInfo, MAX_GPUS>, GpuDetectErr> 
             .map(|v| (v * 1_048_576.0) as u64)
             .unwrap_or(0);
         let utilization: f64 = fields[3].parse().unwrap_or(0.0);
-        let temperature: u64 = fields[4].parse::<f64>().map(|v| v as u64).unwrap_or(0);
+        let temperature: f64 = super::parse_temperature(fields[4]);
 
         gpus.push(GpuInfo {
             name,
@@ -329,7 +329,7 @@ fn detect_dxgi() -> Result<SmallVec<GpuInfo, MAX_GPUS>, GpuDetectErr> {
             memory_total: desc.dedicated_video_memory as u64,
             memory_used: 0,   // DXGI doesn't report per-adapter usage
             utilization: 0.0, // DXGI doesn't report utilization
-            temperature: 0,   // DXGI doesn't report temperature
+            temperature: 0.0, // DXGI doesn't report temperature
             vendor_id: desc.vendor_id,
             device_id: desc.device_id,
         });

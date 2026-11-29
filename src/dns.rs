@@ -215,35 +215,31 @@ static DNS_CACHE: std::sync::LazyLock<DnsCache> = std::sync::LazyLock::new(DnsCa
 /// DNS record types we query.
 const DNS_TYPE_A: u16 = 1; // IPv4 address
 const DNS_TYPE_AAAA: u16 = 28; // IPv6 address
+const DNS_TYPE_CNAME: u16 = 5;
+const DNS_CLASS_IN: u16 = 1;
 
-/// Build a raw DNS query packet.
-///
-/// Wire format (12-byte header + question section):
-///
-/// ```text
-/// Header (12 bytes):
-///   ┌──────────────────┬──────────────────┐
-///   │ Transaction ID    │ Flags            │
-///   │ (2 bytes)         │ (2 bytes)        │
-///   ├──────────────────┼──────────────────┤
-///   │ QDCOUNT          │ ANCOUNT          │
-///   │ (2 bytes)         │ (2 bytes)        │
-///   ├──────────────────┼──────────────────┤
-///   │ NSCOUNT          │ ARCOUNT          │
-///   │ (2 bytes)         │ (2 bytes)        │
-///   └──────────────────┴──────────────────┘
-///
-/// Question section:
-///   QNAME  — length-prefixed labels terminated by NUL (0x00)
-///   QTYPE  — 2 bytes (e.g. 0x0001 for A)
-///   QCLASS — 2 bytes (0x0001 for IN)
-/// ```
+fn random_txid() -> u16 {
+    if let Ok(key) = crate::crypto::ws_generate_key() {
+        return u16::from_be_bytes([key[0], key[1]]);
+    }
+    static COUNTER: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
+    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u16)
+        .unwrap_or(0);
+    nanos ^ seq.wrapping_mul(0x9E37)
+}
+
+/// Build a raw DNS query packet with a CSPRNG transaction ID.
 pub fn build_dns_query(host: &str, qtype: u16) -> Vec<u8> {
+    build_dns_query_with_id(host, qtype, random_txid())
+}
+
+fn build_dns_query_with_id(host: &str, qtype: u16, txid: u16) -> Vec<u8> {
     let mut buf = Vec::with_capacity(64);
 
     // -- Header (12 bytes) --
-    // Transaction ID: pseudo-random from subsecond nanos
-    let txid: u16 = (Instant::now().elapsed().subsec_nanos() & 0xFFFF) as u16;
     buf.extend_from_slice(&txid.to_be_bytes());
 
     // Flags: standard query with recursion desired (0x0100)
@@ -252,19 +248,15 @@ pub fn build_dns_query(host: &str, qtype: u16) -> Vec<u8> {
     // QDCOUNT = 1
     buf.extend_from_slice(&1u16.to_be_bytes());
 
-    // ANCOUNT = 0
+    // ANCOUNT = 0, NSCOUNT = 0, ARCOUNT = 0
     buf.extend_from_slice(&0u16.to_be_bytes());
-
-    // NSCOUNT = 0
     buf.extend_from_slice(&0u16.to_be_bytes());
-
-    // ARCOUNT = 0
     buf.extend_from_slice(&0u16.to_be_bytes());
 
     // -- Question section --
     encode_qname(&mut buf, host);
     buf.extend_from_slice(&qtype.to_be_bytes()); // QTYPE
-    buf.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    buf.extend_from_slice(&DNS_CLASS_IN.to_be_bytes()); // QCLASS = IN
 
     buf
 }
@@ -273,20 +265,137 @@ pub fn build_dns_query(host: &str, qtype: u16) -> Vec<u8> {
 ///
 /// Example: `"api.example.com"` → `\x03api\x07example\x03com\x00`
 fn encode_qname(buf: &mut Vec<u8>, host: &str) {
-    for label in host.split('.') {
+    let trimmed = host.trim_end_matches('.');
+    for label in trimmed.split('.') {
         let label_bytes = label.as_bytes();
+        if label_bytes.is_empty() || label_bytes.len() > 63 {
+            continue;
+        }
         buf.push(label_bytes.len() as u8);
         buf.extend_from_slice(label_bytes);
     }
     buf.push(0x00); // terminating NUL
 }
 
-/// Parse IP addresses from a raw DNS response.
-///
-/// Handles DNS name compression pointers (0xC0xx) in the question and answer
-/// sections. Extracts A (type 1) and AAAA (type 28) records from the answer
-/// section. Returns addresses with port 0 — caller assigns the port.
+/// Decode a DNS domain name at `start`, following up to 16 compression pointers
+/// (loop-safe and bounds-checked). Returns `(lowercase_name, next_offset)`.
+fn decode_dns_name(data: &[u8], start: usize) -> Result<(String, usize), DnsErr> {
+    let mut pos = start;
+    let mut jumped = false;
+    let mut next_pos = start;
+    let mut jumps = 0usize;
+    let mut labels = Vec::new();
+    let mut total_len = 0usize;
+
+    loop {
+        if pos >= data.len() {
+            return Err(DnsErr::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated DNS name",
+            )));
+        }
+        let len = data[pos];
+        if len & 0xC0 == 0xC0 {
+            if pos + 1 >= data.len() {
+                return Err(DnsErr::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated DNS pointer",
+                )));
+            }
+            let offset = (((len & 0x3F) as usize) << 8) | (data[pos + 1] as usize);
+            if offset >= data.len() {
+                return Err(DnsErr::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "out-of-bounds DNS pointer",
+                )));
+            }
+            if !jumped {
+                next_pos = pos + 2;
+                jumped = true;
+            }
+            jumps += 1;
+            if jumps > 16 {
+                return Err(DnsErr::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "DNS compression pointer loop",
+                )));
+            }
+            pos = offset;
+            continue;
+        }
+        if len & 0xC0 != 0 {
+            return Err(DnsErr::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid DNS label type",
+            )));
+        }
+        if len == 0 {
+            if !jumped {
+                next_pos = pos + 1;
+            }
+            break;
+        }
+        let l = len as usize;
+        let end = pos
+            .checked_add(1 + l)
+            .filter(|&e| e <= data.len())
+            .ok_or_else(|| {
+                DnsErr::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated DNS label",
+                ))
+            })?;
+        total_len = total_len.saturating_add(l + 1);
+        if total_len > 255 {
+            return Err(DnsErr::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DNS name exceeds 255 bytes",
+            )));
+        }
+        let label = std::str::from_utf8(&data[pos + 1..end]).map_err(|_| {
+            DnsErr::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "non-UTF8 DNS label",
+            ))
+        })?;
+        labels.push(label.to_ascii_lowercase());
+        pos = end;
+    }
+
+    Ok((labels.join("."), next_pos))
+}
+
+/// Parse IP addresses from a raw DNS response (unvalidated standalone helper).
 pub fn parse_dns_response(response: &[u8]) -> Result<Vec<SocketAddr>, DnsErr> {
+    parse_dns_response_inner(response, None)
+}
+
+/// Parse and strictly validate a DNS response against the outgoing query:
+/// - `txid` matches
+/// - QR=1 (response), OPCODE=0, RCODE=0 (no error)
+/// - Question section matches `(host, qtype, IN)`
+/// - Answer records belong to `host` (or a CNAME chain rooted at `host`) and
+///   match `qtype` + `IN`.
+fn parse_dns_response_validated(
+    response: &[u8],
+    expected_txid: u16,
+    expected_host: &str,
+    expected_qtype: u16,
+) -> Result<Vec<SocketAddr>, DnsErr> {
+    parse_dns_response_inner(
+        response,
+        Some((
+            expected_txid,
+            expected_host.trim_end_matches('.').to_ascii_lowercase(),
+            expected_qtype,
+        )),
+    )
+}
+
+fn parse_dns_response_inner(
+    response: &[u8],
+    expected: Option<(u16, String, u16)>,
+) -> Result<Vec<SocketAddr>, DnsErr> {
     if response.len() < 12 {
         return Err(DnsErr::Io(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -295,40 +404,89 @@ pub fn parse_dns_response(response: &[u8]) -> Result<Vec<SocketAddr>, DnsErr> {
     }
 
     // Parse header
-    let _txid = u16::from_be_bytes([response[0], response[1]]);
-    let _flags = u16::from_be_bytes([response[2], response[3]]);
+    let txid = u16::from_be_bytes([response[0], response[1]]);
+    let flags = u16::from_be_bytes([response[2], response[3]]);
     let qdcount = u16::from_be_bytes([response[4], response[5]]) as usize;
     let ancount = u16::from_be_bytes([response[6], response[7]]) as usize;
+
+    if let Some((exp_txid, _, _)) = &expected {
+        if txid != *exp_txid {
+            return Err(DnsErr::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DNS transaction ID mismatch",
+            )));
+        }
+        // QR bit must be 1 (response), OPCODE must be 0 (standard query).
+        if (flags & 0x8000) == 0 || (flags & 0x7800) != 0 {
+            return Err(DnsErr::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DNS invalid response flags",
+            )));
+        }
+        let rcode = flags & 0x000F;
+        if rcode != 0 {
+            // Valid DNS error response (e.g. NXDOMAIN / SERVFAIL) for this query.
+            return Ok(Vec::new());
+        }
+        if qdcount != 1 {
+            return Err(DnsErr::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DNS response unexpected question count",
+            )));
+        }
+    }
+
+    let mut pos: usize = 12; // skip header
+
+    // -- Parse/verify question section --
+    for _ in 0..qdcount {
+        let (qname, next) = decode_dns_name(response, pos)?;
+        pos = next;
+        if pos + 4 > response.len() {
+            return Err(DnsErr::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated DNS question",
+            )));
+        }
+        let qtype = u16::from_be_bytes([response[pos], response[pos + 1]]);
+        let qclass = u16::from_be_bytes([response[pos + 2], response[pos + 3]]);
+        pos += 4;
+        if let Some((_, ref exp_host, exp_qtype)) = expected
+            && (qname != *exp_host || qtype != exp_qtype || qclass != DNS_CLASS_IN)
+        {
+            return Err(DnsErr::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DNS question mismatch",
+            )));
+        }
+    }
 
     if ancount == 0 {
         return Ok(Vec::new());
     }
 
-    let mut pos: usize = 12; // skip header
-
-    // -- Skip question section --
-    for _ in 0..qdcount {
-        pos = skip_name(response, pos)?;
-        pos += 4; // QTYPE (2) + QCLASS (2)
-    }
+    // Track allowed owner names (starts with the queried host; expands via CNAME).
+    let mut allowed_owners: Vec<String> = match &expected {
+        Some((_, host, _)) => vec![host.clone()],
+        None => Vec::new(),
+    };
 
     // -- Parse answer section --
-    let mut addrs: Vec<SocketAddr> = Vec::with_capacity(ancount);
+    let mut addrs: Vec<SocketAddr> = Vec::with_capacity(ancount.min(64));
 
     for _ in 0..ancount {
-        if pos + 10 > response.len() {
+        if pos >= response.len() {
             break;
         }
-
-        // NAME: may be a pointer (2 bytes) or a sequence of labels
-        pos = skip_name(response, pos)?;
+        let (owner, next) = decode_dns_name(response, pos)?;
+        pos = next;
 
         if pos + 10 > response.len() {
             break;
         }
 
         let atype = u16::from_be_bytes([response[pos], response[pos + 1]]);
-        let _aclass = u16::from_be_bytes([response[pos + 2], response[pos + 3]]);
+        let aclass = u16::from_be_bytes([response[pos + 2], response[pos + 3]]);
         let _ttl = u32::from_be_bytes([
             response[pos + 4],
             response[pos + 5],
@@ -342,24 +500,41 @@ pub fn parse_dns_response(response: &[u8]) -> Result<Vec<SocketAddr>, DnsErr> {
             break;
         }
 
-        match atype {
-            DNS_TYPE_A if rdlength == 4 => {
-                let ip = std::net::Ipv4Addr::new(
-                    response[pos],
-                    response[pos + 1],
-                    response[pos + 2],
-                    response[pos + 3],
-                );
-                addrs.push(SocketAddr::V4(SocketAddrV4::new(ip, 0)));
-            }
-            DNS_TYPE_AAAA if rdlength == 16 => {
-                let mut octets = [0u8; 16];
-                octets.copy_from_slice(&response[pos..pos + 16]);
-                let ip = std::net::Ipv6Addr::from(octets);
-                addrs.push(SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, 0)));
-            }
-            _ => {
-                // CNAME, MX, NS, etc. — skip
+        let owner_allowed = expected.is_none() || allowed_owners.iter().any(|n| n == &owner);
+        if aclass == DNS_CLASS_IN && owner_allowed {
+            match atype {
+                DNS_TYPE_CNAME => {
+                    if let Ok((target, _)) = decode_dns_name(response, pos)
+                        && allowed_owners.len() < 16
+                        && !allowed_owners.iter().any(|n| n == &target)
+                    {
+                        allowed_owners.push(target);
+                    }
+                }
+                DNS_TYPE_A
+                    if rdlength == 4
+                        && expected.as_ref().is_none_or(|(_, _, qt)| *qt == DNS_TYPE_A) =>
+                {
+                    let ip = std::net::Ipv4Addr::new(
+                        response[pos],
+                        response[pos + 1],
+                        response[pos + 2],
+                        response[pos + 3],
+                    );
+                    addrs.push(SocketAddr::V4(SocketAddrV4::new(ip, 0)));
+                }
+                DNS_TYPE_AAAA
+                    if rdlength == 16
+                        && expected
+                            .as_ref()
+                            .is_none_or(|(_, _, qt)| *qt == DNS_TYPE_AAAA) =>
+                {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(&response[pos..pos + 16]);
+                    let ip = std::net::Ipv6Addr::from(octets);
+                    addrs.push(SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, 0)));
+                }
+                _ => {}
             }
         }
 
@@ -370,97 +545,93 @@ pub fn parse_dns_response(response: &[u8]) -> Result<Vec<SocketAddr>, DnsErr> {
 }
 
 /// Skip over a DNS name at `pos`, handling compression pointers.
-///
-/// A name is either:
-///   - A sequence of length-prefixed labels terminated by 0x00
-///   - A compression pointer (top 2 bits = 11) → 2 bytes total, pointing
-///     to an offset in the message where the name continues
-///
-/// Returns the byte position after the name.
-fn skip_name(data: &[u8], mut pos: usize) -> Result<usize, DnsErr> {
-    loop {
-        if pos >= data.len() {
-            return Err(DnsErr::Io(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated DNS name",
-            )));
-        }
-
-        let len = data[pos];
-
-        // Check for compression pointer: top 2 bits = 0b11
-        if len & 0xC0 == 0xC0 {
-            // 2-byte pointer — skip it and we're done with this name
-            return Ok(pos + 2);
-        }
-
-        if len == 0x00 {
-            // End of name
-            return Ok(pos + 1);
-        }
-
-        // Regular label: skip the length byte + label bytes
-        pos += 1 + len as usize;
-    }
+fn skip_name(data: &[u8], pos: usize) -> Result<usize, DnsErr> {
+    decode_dns_name(data, pos).map(|(_, next)| next)
 }
 
 // ============================================================================
 // Raw UDP DNS query — send query to a specific DNS server
 // ============================================================================
 
+/// Connect a UDP socket to `dns_server` (supports IPv4 and IPv6 resolvers) so
+/// the kernel rejects datagrams from unrelated peers.
+fn connect_dns_socket(dns_server: &str) -> Result<UdpSocket, DnsErr> {
+    let target: SocketAddr = dns_server
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| DnsErr::NoAddresses(dns_server.to_string()))?;
+    let bind_addr = match target {
+        SocketAddr::V4(_) => "0.0.0.0:0",
+        SocketAddr::V6(_) => "[::]:0",
+    };
+    let socket = UdpSocket::bind(bind_addr)?;
+    socket.connect(target)?;
+    Ok(socket)
+}
+
+/// Send one DNS query on a connected UDP socket and read until a response
+/// matching `(txid, host, qtype)` arrives or `deadline` expires.
+/// Mismatched/stale replies are discarded without resetting `deadline`.
+fn exchange_dns_query(
+    socket: &UdpSocket,
+    host: &str,
+    qtype: u16,
+    port: u16,
+    deadline: Instant,
+) -> Result<Option<Vec<SocketAddr>>, DnsErr> {
+    let txid = random_txid();
+    let query = build_dns_query_with_id(host, qtype, txid);
+    socket.send(&query)?;
+
+    let mut response_buf = [0u8; 1500];
+    loop {
+        let rem = remaining_ms(deadline);
+        if rem == 0 {
+            return Ok(None);
+        }
+        socket.set_read_timeout(Some(Duration::from_millis(rem)))?;
+        match socket.recv(&mut response_buf) {
+            Ok(n) => {
+                if let Ok(addrs) =
+                    parse_dns_response_validated(&response_buf[..n], txid, host, qtype)
+                {
+                    return Ok(Some(addrs.into_iter().map(|a| set_port(a, port)).collect()));
+                }
+                // Discard mismatched / stale / malformed datagram and keep waiting
+                // until the original deadline.
+            }
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(DnsErr::Io(e)),
+        }
+    }
+}
+
 /// Send a DNS query to `dns_server` and return the resolved addresses.
 ///
 /// Queries both A and AAAA records, merges results. Uses a single
 /// `DNS_QUERY_TIMEOUT` (10 s) per query.
 fn query_dns_server(dns_server: &str, host: &str, port: u16) -> Result<Vec<SocketAddr>, DnsErr> {
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
-    socket.set_read_timeout(Some(DNS_QUERY_TIMEOUT))?;
-
+    let socket = connect_dns_socket(dns_server)?;
     let mut all_addrs: Vec<SocketAddr> = Vec::new();
 
     // Query A records (IPv4)
-    let query_a = build_dns_query(host, DNS_TYPE_A);
-    socket.send_to(&query_a, dns_server)?;
-
-    let mut response_buf = [0u8; 512];
-    match socket.recv_from(&mut response_buf) {
-        Ok((n, _)) => {
-            if let Ok(addrs) = parse_dns_response(&response_buf[..n]) {
-                for addr in addrs {
-                    all_addrs.push(set_port(addr, port));
-                }
-            }
-        }
-        Err(ref e)
-            if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
-        {
-            // Timeout — continue to AAAA query
-        }
-        Err(e) => return Err(DnsErr::Io(e)),
+    let deadline_a = Instant::now() + DNS_QUERY_TIMEOUT;
+    if let Some(addrs) = exchange_dns_query(&socket, host, DNS_TYPE_A, port, deadline_a)? {
+        all_addrs.extend(addrs);
     }
 
     // Query AAAA records (IPv6)
-    let query_aaaa = build_dns_query(host, DNS_TYPE_AAAA);
-    socket.send_to(&query_aaaa, dns_server)?;
-
-    let mut response_buf = [0u8; 512];
-    match socket.recv_from(&mut response_buf) {
-        Ok((n, _)) => {
-            if let Ok(addrs) = parse_dns_response(&response_buf[..n]) {
-                for addr in addrs {
-                    all_addrs.push(set_port(addr, port));
-                }
-            }
-        }
-        Err(ref e)
-            if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
-        {
-            // Timeout — ok, we may have A records
-        }
+    let deadline_aaaa = Instant::now() + DNS_QUERY_TIMEOUT;
+    match exchange_dns_query(&socket, host, DNS_TYPE_AAAA, port, deadline_aaaa) {
+        Ok(Some(addrs)) => all_addrs.extend(addrs),
+        Ok(None) => {}
         Err(e) => {
-            // If we got A records, ignore AAAA error
             if all_addrs.is_empty() {
-                return Err(DnsErr::Io(e));
+                return Err(e);
             }
         }
     }
@@ -473,16 +644,6 @@ fn query_dns_server(dns_server: &str, host: &str, port: u16) -> Result<Vec<Socke
 // ============================================================================
 
 /// Send DNS queries using Happy Eyeballs lite.
-///
-/// Strategy (RFC 8305 inspired):
-/// 1. Query the **preferred** address family first.
-/// 2. If no response arrives within `HAPPY_EYEBALLS_FAMILY_TIMEOUT` (750 ms),
-///    also fire a query for the other family.
-/// 3. Overall budget: `HAPPY_EYEBALLS_OVERALL_TIMEOUT` (5 s).
-/// 4. Results are returned in preference order (preferred family first).
-///
-/// This minimizes tail latency on dual-stack hosts where one family is
-/// unreachable or slow.
 fn query_dns_server_happy_eyeballs(
     dns_server: &str,
     host: &str,
@@ -496,7 +657,7 @@ fn query_dns_server_happy_eyeballs(
         (DNS_TYPE_AAAA, DNS_TYPE_A)
     };
 
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
+    let socket = connect_dns_socket(dns_server)?;
     let overall_deadline = Instant::now() + HAPPY_EYEBALLS_OVERALL_TIMEOUT;
 
     let mut preferred_addrs: Vec<SocketAddr> = Vec::new();
@@ -509,35 +670,15 @@ fn query_dns_server_happy_eyeballs(
             "overall budget exhausted before query".into(),
         ));
     }
-    socket.set_read_timeout(Some(Duration::from_millis(
-        remaining.min(HAPPY_EYEBALLS_FAMILY_TIMEOUT.as_millis() as u64),
-    )))?;
-
-    let query_first = build_dns_query(host, first_type);
-    socket.send_to(&query_first, dns_server)?;
-
-    let mut response_buf = [0u8; 512];
-    let _first_got_response = match socket.recv_from(&mut response_buf) {
-        Ok((n, _)) => {
-            if let Ok(addrs) = parse_dns_response(&response_buf[..n]) {
-                for addr in addrs {
-                    preferred_addrs.push(set_port(addr, port));
-                }
-            }
-            true
-        }
-        Err(ref e)
-            if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
-        {
-            false
-        }
-        Err(e) => return Err(DnsErr::Io(e)),
-    };
+    let phase1_deadline = Instant::now()
+        + Duration::from_millis(remaining.min(HAPPY_EYEBALLS_FAMILY_TIMEOUT.as_millis() as u64));
+    if let Some(addrs) = exchange_dns_query(&socket, host, first_type, port, phase1_deadline)? {
+        preferred_addrs.extend(addrs);
+    }
 
     // --- Phase 2: second family (always sent, even if first succeeded) ---
     let remaining = remaining_ms(overall_deadline);
     if remaining == 0 {
-        // Preferred family timed out and no budget left
         if preferred_addrs.is_empty() {
             return Err(DnsErr::Timeout(format!(
                 "Happy Eyeballs overall timeout for '{}' on {}",
@@ -546,28 +687,12 @@ fn query_dns_server_happy_eyeballs(
         }
         return Ok(preferred_addrs);
     }
-    socket.set_read_timeout(Some(Duration::from_millis(remaining)))?;
-
-    let query_second = build_dns_query(host, second_type);
-    socket.send_to(&query_second, dns_server)?;
-
-    match socket.recv_from(&mut response_buf) {
-        Ok((n, _)) => {
-            if let Ok(addrs) = parse_dns_response(&response_buf[..n]) {
-                for addr in addrs {
-                    other_addrs.push(set_port(addr, port));
-                }
-            }
-        }
-        Err(ref e)
-            if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
-        {
-            // Second family timed out — that's ok
-        }
+    match exchange_dns_query(&socket, host, second_type, port, overall_deadline) {
+        Ok(Some(addrs)) => other_addrs.extend(addrs),
+        Ok(None) => {}
         Err(e) => {
-            // If we already have preferred results, ignore second-family error
             if preferred_addrs.is_empty() && other_addrs.is_empty() {
-                return Err(DnsErr::Io(e));
+                return Err(e);
             }
         }
     }
@@ -1234,6 +1359,53 @@ mod tests {
     fn test_parse_dns_response_too_short() {
         let response = vec![0x00; 10];
         assert!(parse_dns_response(&response).is_err());
+    }
+
+    #[test]
+    fn dns_validation_rejects_mismatched_txid_question_owner_and_pointer_loops() {
+        // Valid response for example.com A with txid 0x1234.
+        let mut resp: Vec<u8> = vec![
+            0x12, 0x34, // TXID
+            0x81, 0x80, // QR=1, OPCODE=0, RCODE=0
+            0x00, 0x01, // QDCOUNT = 1
+            0x00, 0x01, // ANCOUNT = 1
+            0x00, 0x00, 0x00, 0x00, // NS/AR
+            0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00,
+            0x01, 0x00, 0x01, // A / IN
+            0xC0, 0x0C, // owner -> example.com
+            0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3C, 0x00, 0x04, 198, 51, 100, 7,
+        ];
+        let ok = parse_dns_response_validated(&resp, 0x1234, "example.com", DNS_TYPE_A).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].ip().to_string(), "198.51.100.7");
+
+        // Wrong txid rejected.
+        assert!(parse_dns_response_validated(&resp, 0x9999, "example.com", DNS_TYPE_A).is_err());
+        // Wrong question host rejected.
+        assert!(parse_dns_response_validated(&resp, 0x1234, "other.com", DNS_TYPE_A).is_err());
+        // Wrong qtype rejected.
+        assert!(parse_dns_response_validated(&resp, 0x1234, "example.com", DNS_TYPE_AAAA).is_err());
+        // Query packet (QR=0) rejected.
+        resp[2] = 0x01;
+        assert!(parse_dns_response_validated(&resp, 0x1234, "example.com", DNS_TYPE_A).is_err());
+
+        // Self-referential compression pointer loop must error cleanly, never infinite-loop.
+        let loop_pkt: Vec<u8> = vec![
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x0C,
+        ];
+        assert!(parse_dns_response(&loop_pkt).is_err());
+
+        // Deterministic fuzz over arbitrary bytes must never panic.
+        let mut seed = 0xDEAD_BEEF_1234_5678u64;
+        for len in 0..128 {
+            let mut pkt = Vec::with_capacity(len);
+            for _ in 0..len {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                pkt.push((seed >> 24) as u8);
+            }
+            let _ = parse_dns_response(&pkt);
+            let _ = parse_dns_response_validated(&pkt, 0x1234, "example.com", DNS_TYPE_A);
+        }
     }
 
     #[test]

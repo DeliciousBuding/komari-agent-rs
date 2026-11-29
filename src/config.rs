@@ -320,7 +320,7 @@ pub fn help_text() -> &'static str {
 
 /// Compiled feature set as a comma-separated string (`none` when empty) —
 /// shared by `--version` and the startup-config snapshot.
-#[allow(clippy::vec_init_then_push)] // feature set is cfg-gated; cannot be a literal
+#[allow(clippy::vec_init_then_push, unused_mut)] // feature set is cfg-gated; cannot be a literal
 fn compiled_features_csv() -> String {
     let mut features: Vec<&str> = Vec::new();
     #[cfg(feature = "ping")]

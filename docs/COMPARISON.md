@@ -1,5 +1,5 @@
 # Compatibility and support matrix
-Last updated: 2026-10-22
+Last updated: 2026-11-29
 
 This matrix describes this agent's supported surface, not a performance ranking. The wire contract comes from the upstream Komari server, with the Go agent used as a behavior reference.
 
@@ -11,9 +11,9 @@ This matrix describes this agent's supported surface, not a performance ranking.
 | v2 report / basicInfo | WebSocket and HTTP POST |
 | v2 pull / event ack | HTTP fallback; deduplicated dispatch |
 | ICMP/TCP/HTTP ping | Default ping feature; platform/network privileges still apply |
-| GPU | gpu-detection feature and runtime enable_gpu; external tooling or platform fallback |
+| GPU | gpu-detection feature and runtime enable_gpu; external tooling or platform fallback; preserves decimal temperature precision (Komari 1.6.2+) while encoding integer readings as JSON integers |
 | One-shot exec | Explicit disable_exec=false; separate from WebSSH; bounded execution/output |
-| Interactive terminal | terminal feature, disable_web_ssh=false and non-http_only |
+| Interactive terminal | terminal feature, disable_web_ssh=false and non-http_only; supports Komari 1.6.2+ control frames (`ready`/`resize`/`input`/`heartbeat`/`abort`/`terminate`), bounded same-ID PTY reattach with fixed 5-min retention, and 30s/75s transport keepalive |
 | startupConfig | Effective settings and version/features, credentials redacted |
 | Self-update | self-update feature and explicit disable_auto_update=false |
 | Server-requested switchVersion | self-update/full build plus disable_web_ssh=false and disable_auto_update=false; stable checksum-verified releases only |

@@ -52,7 +52,7 @@ fn detect_system_profiler() -> Result<SmallVec<GpuInfo, MAX_GPUS>, GpuDetectErr>
                     memory_total: mem,
                     memory_used: 0,
                     utilization: 0.0,
-                    temperature: 0,
+                    temperature: 0.0,
                     vendor_id: 0,
                     device_id: 0,
                 });

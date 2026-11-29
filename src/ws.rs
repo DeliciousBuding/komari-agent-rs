@@ -51,6 +51,8 @@ pub enum WsErr {
     Dns(String),
     /// HTTP upgrade handshake failure (bad status, missing header, accept mismatch).
     Handshake(String),
+    /// HTTP upgrade rejected with a concrete non-101 status code (e.g. 401/403/404/410).
+    HandshakeStatus(u16),
     /// WebSocket protocol violation (bad frame, unknown opcode, oversized payload).
     Protocol(String),
     /// Internal buffer exhausted (should not occur with 4096+ byte stack buffers).
@@ -64,6 +66,13 @@ impl std::fmt::Display for WsErr {
             Self::Tls(e) => write!(f, "TLS error: {}", e),
             Self::Dns(e) => write!(f, "DNS error: {}", e),
             Self::Handshake(e) => write!(f, "handshake error: {}", e),
+            Self::HandshakeStatus(code) => {
+                write!(
+                    f,
+                    "handshake error: expected HTTP 101 Switching Protocols, got {}",
+                    code
+                )
+            }
             Self::Protocol(e) => write!(f, "protocol error: {}", e),
             Self::BufferFull => write!(f, "buffer full"),
         }
@@ -411,10 +420,7 @@ impl WsConnection {
         let (status_code, accept_header, permessage) = parse_http_response(response)?;
 
         if status_code != 101 {
-            return Err(WsErr::Handshake(format!(
-                "expected HTTP 101 Switching Protocols, got {}",
-                status_code
-            )));
+            return Err(WsErr::HandshakeStatus(status_code));
         }
 
         let accept_value = accept_header

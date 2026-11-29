@@ -65,19 +65,6 @@ pub fn run(config: &Config) -> ! {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Heartbeat (fallback — kept until monitor is fully wired)
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// Build a minimal JSON-RPC v2 `agent.report` notification for connectivity
-/// testing.  Placeholder until real system metrics (via `monitor::generate_report`)
-/// are wired in Phase 2.
-#[allow(dead_code)]
-fn build_static_heartbeat() -> Vec<u8> {
-    let params = br#"{"cpu":{"usage":0.0},"ram":{"total":0,"used":0,"swap":0},"disk":[],"network":[],"uptime":0,"os":"","arch":""}"#;
-    v2::new_notification(v2::METHOD_AGENT_REPORT, params)
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
 // Basic info upload (periodic — called from reconnection loop)
 // ═══════════════════════════════════════════════════════════════════════════
 

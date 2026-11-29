@@ -92,12 +92,11 @@ pub struct Monitor {
     /// `totalDown` come from these persisted month-to-date totals instead of
     /// the raw process-lifetime interface counters.
     pub netstatic: Option<netstatic::NetStatic>,
-    /// Previous aggregate raw TX counter (sum across interfaces) — used to
-    /// derive per-tick byte deltas fed into [`netstatic`].
-    prev_total_up: u64,
-    /// Previous aggregate raw RX counter (sum across interfaces).
-    prev_total_down: u64,
-    /// False until the first tick seeds [`prev_total_up`] / [`prev_total_down`].
+    /// Previous per-interface raw TX/RX counters keyed by interface name so an
+    /// interface disappearing or resetting never causes an aggregate counter
+    /// wraparound spike in monthly traffic accounting.
+    prev_netstatic_totals: Vec<(String, u64, u64)>,
+    /// False until the first tick seeds [`prev_netstatic_totals`].
     net_total_ready: bool,
     /// Suppress repeated persistence errors until a save succeeds again.
     netstatic_save_failed: bool,
@@ -111,8 +110,7 @@ impl Monitor {
             prev_cpu: cpu::PrevCpu::default(),
             prev_net: net::PrevNetSnapshot::new(),
             netstatic: None,
-            prev_total_up: 0,
-            prev_total_down: 0,
+            prev_netstatic_totals: Vec::new(),
             net_total_ready: false,
             netstatic_save_failed: false,
         }
@@ -280,28 +278,17 @@ fn encode_report(
     //
     // When month_rotate != 0 the report's `totalUp` / `totalDown` come from
     // the netstatic month-to-date totals instead of the raw process-lifetime
-    // interface counters.  Per-tick byte deltas are accumulated and persisted
-    // every tick so a restart resumes the running monthly total.
-    //
-    // The previous aggregate counters are read into locals before taking the
-    // netstatic field borrow, then written back after — this keeps the field
-    // borrow disjoint from the other `monitor` field accesses.
-    let prev_up = monitor.prev_total_up;
-    let prev_down = monitor.prev_total_down;
-    let ready = monitor.net_total_ready;
-    // Snapshot the raw aggregate counters *before* they are overwritten by
-    // the netstatic month-to-date totals — these are the per-tick delta
-    // baseline for the next tick.
-    let raw_total_up = net_total_up;
-    let raw_total_down = net_total_down;
+    // interface counters. Deltas are computed per-interface with saturating
+    // subtraction so an interface disappearing, appearing, or resetting its
+    // counter never produces a ~u64::MAX wraparound spike.
+    let current_iface_totals: Vec<(String, u64, u64)> = net_entries
+        .iter()
+        .map(|ni| (ni.name().to_string(), ni.total_up, ni.total_down))
+        .collect();
     if let Some(ref mut ns) = monitor.netstatic {
-        // Derive this tick's byte delta from the raw aggregate counters.
-        // wrapping_sub mirrors the kernel counter-wrap handling used by the
-        // per-interface delta path; the first tick seeds the baseline without
-        // contributing a (huge) bogus delta.
-        if ready {
-            let up_delta = raw_total_up.wrapping_sub(prev_up);
-            let down_delta = raw_total_down.wrapping_sub(prev_down);
+        if monitor.net_total_ready {
+            let (up_delta, down_delta) =
+                compute_netstatic_deltas(&monitor.prev_netstatic_totals, &current_iface_totals);
             ns.update(up_delta, down_delta);
         }
 
@@ -329,10 +316,8 @@ fn encode_report(
         net_total_up = ns.tx_bytes;
         net_total_down = ns.rx_bytes;
     }
-    // Seed the next tick's delta baseline from the raw counters (NOT the
-    // persisted month-to-date totals, which reset on rotation).
-    monitor.prev_total_up = raw_total_up;
-    monitor.prev_total_down = raw_total_down;
+    // Seed the next tick's per-interface baseline from the raw counters.
+    monitor.prev_netstatic_totals = current_iface_totals;
     monitor.net_total_ready = true;
 
     // ── Load: /proc/loadavg ──
@@ -353,8 +338,12 @@ fn encode_report(
         0
     });
 
-    // ── Uptime: /proc/uptime ──
-    let uptime_secs = uptime::collect_uptime().unwrap_or_else(|_| {
+    // ── Uptime: /proc/uptime (honors config.host_proc on Linux) ──
+    #[cfg(target_os = "linux")]
+    let uptime_res = uptime::linux::collect_uptime_with_proc(&config.host_proc);
+    #[cfg(not(target_os = "linux"))]
+    let uptime_res = uptime::collect_uptime();
+    let uptime_secs = uptime_res.unwrap_or_else(|_| {
         message.push_str("uptime error; ");
         0
     });
@@ -454,12 +443,18 @@ fn encode_report(
                         let (memory_total, memory_used) =
                             sanitize_used_total(gpu_info.memory_total, gpu_info.memory_used);
                         let utilization = sanitize_percent(gpu_info.utilization);
+                        let temperature =
+                            if gpu_info.temperature.is_finite() && gpu_info.temperature >= 0.0 {
+                                gpu_info.temperature
+                            } else {
+                                0.0
+                            };
                         j.begin_obj()?;
                         j.str_field(Field::Name, &gpu_info.name)?;
                         j.u64_field(Field::MemoryTotal, memory_total)?;
                         j.u64_field(Field::MemoryUsed, memory_used)?;
                         j.f64_field(Field::Utilization, utilization)?;
-                        j.u64_field(Field::Temperature, gpu_info.temperature)?;
+                        j.f64_precise_field(Field::Temperature, temperature)?;
                         j.end_obj()?;
                     }
                     j.end_arr()?;
@@ -482,6 +477,21 @@ fn encode_report(
     j.end_obj()?; // close top-level object
 
     Ok(j.finish().len())
+}
+
+fn compute_netstatic_deltas(
+    prev: &[(String, u64, u64)],
+    curr: &[(String, u64, u64)],
+) -> (u64, u64) {
+    let mut up_delta = 0u64;
+    let mut down_delta = 0u64;
+    for (name, tx, rx) in curr {
+        if let Some((_, ptx, prx)) = prev.iter().find(|(p, _, _)| p == name) {
+            up_delta = up_delta.saturating_add(tx.saturating_sub(*ptx));
+            down_delta = down_delta.saturating_add(rx.saturating_sub(*prx));
+        }
+    }
+    (up_delta, down_delta)
 }
 
 fn sanitize_percent(value: f64) -> f64 {
@@ -517,5 +527,22 @@ mod tests {
         assert_eq!(sanitize_used_total(100, 40), (100, 40));
         assert_eq!(sanitize_used_total(100, 140), (100, 100));
         assert_eq!(sanitize_used_total(0, 140), (0, 0));
+    }
+
+    #[test]
+    fn netstatic_deltas_survive_interface_removal_addition_and_reset() {
+        let prev = vec![
+            ("eth0".to_string(), 1000, 2000),
+            ("wg0".to_string(), 500, 600),
+        ];
+        // wg0 disappears (aggregate drops), eth0 increments, eth1 newly appears.
+        let curr = vec![
+            ("eth0".to_string(), 1250, 2300),
+            ("eth1".to_string(), 9999, 8888),
+        ];
+        assert_eq!(compute_netstatic_deltas(&prev, &curr), (250, 300));
+        // Counter reset on eth0 saturates to 0 rather than wrapping near u64::MAX.
+        let reset = vec![("eth0".to_string(), 100, 50)];
+        assert_eq!(compute_netstatic_deltas(&prev, &reset), (0, 0));
     }
 }

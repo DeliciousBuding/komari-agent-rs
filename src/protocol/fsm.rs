@@ -1,8 +1,6 @@
-//! Protocol negotiation and connection lifecycle state machines.
+//! Protocol negotiation state machine.
 //!
-//! Two independent, zero-allocation FSMs:
-//! - [`ProtocolFsm`] — v2 transport selection with 3-strike WS fallback.
-//! - [`ConnectionFsm`] — TCP → TLS → WS connection lifecycle.
+//! Zero-allocation [`ProtocolFsm`] — v2 transport selection with 3-strike WS fallback.
 //!
 //! ## Fallback rules
 //!
@@ -10,14 +8,9 @@
 //! 2. After 3 consecutive WS failures, use `HttpV2` indefinitely.
 //! 3. Periodically re-probe WS unless HTTP-only was explicitly selected.
 //! 4. Never change wire protocol: Komari >= 1.5 removed v1 endpoints.
-//!
-//! `ProtocolFsm` drives the live reconnection loop. `ConnectionFsm` (TCP → TLS →
-//! WS lifecycle) plus a few `FailureKind` variants are kept as a complete
-//! parity/observability surface but not yet wired into the agent. Allow
-//! dead_code for that surface.
-#![allow(dead_code)]
 //! 5. On any successful connection → `on_success()` resets all counters.
 //! 6. On preferred-transport re-probe → `on_reconnect()` clears counters.
+#![allow(dead_code)]
 
 /// Which v2 transport is currently active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,93 +116,6 @@ impl Default for ProtocolFsm {
 }
 
 // ---------------------------------------------------------------------------
-// ConnectionFsm — TCP → TLS → WS lifecycle
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnState {
-    Disconnected,
-    Resolving,
-    TcpConnecting,
-    TlsHandshaking,
-    WsHandshaking,
-    Online,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnEvent {
-    ResolveStarted,
-    ResolveOk,
-    ResolveFailed,
-    TcpConnectStarted,
-    TcpConnected,
-    TcpFailed,
-    TlsStarted,
-    TlsOk,
-    TlsFailed,
-    WsUpgradeOk,
-    WsUpgradeFailed,
-    Disconnect,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConnectionFsm {
-    state: ConnState,
-}
-
-impl ConnectionFsm {
-    pub fn new() -> Self {
-        Self {
-            state: ConnState::Disconnected,
-        }
-    }
-
-    #[inline]
-    pub fn state(&self) -> ConnState {
-        self.state
-    }
-
-    #[inline]
-    pub fn is_online(&self) -> bool {
-        self.state == ConnState::Online
-    }
-
-    pub fn transition(&mut self, event: ConnEvent) -> ConnState {
-        use ConnEvent::*;
-
-        // Disconnect event — global reset from any state.
-        if event == Disconnect {
-            self.state = ConnState::Disconnected;
-            return self.state;
-        }
-
-        self.state = match (self.state, event) {
-            (ConnState::Disconnected, ResolveStarted) => ConnState::Resolving,
-            (ConnState::Disconnected, TcpConnectStarted) => ConnState::TcpConnecting,
-            (ConnState::Resolving, ResolveOk) => ConnState::TcpConnecting,
-            (ConnState::Resolving, ResolveFailed) => ConnState::Disconnected,
-            (ConnState::Resolving, TcpConnectStarted) => ConnState::TcpConnecting,
-            (ConnState::TcpConnecting, TcpConnected) => ConnState::TlsHandshaking,
-            (ConnState::TcpConnecting, TcpFailed) => ConnState::Disconnected,
-            (ConnState::TcpConnecting, TlsStarted) => ConnState::TlsHandshaking,
-            (ConnState::TlsHandshaking, TlsOk) => ConnState::WsHandshaking,
-            (ConnState::TlsHandshaking, TlsFailed) => ConnState::Disconnected,
-            (ConnState::WsHandshaking, WsUpgradeOk) => ConnState::Online,
-            (ConnState::WsHandshaking, WsUpgradeFailed) => ConnState::Disconnected,
-            _ => self.state,
-        };
-
-        self.state
-    }
-}
-
-impl Default for ConnectionFsm {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -285,25 +191,5 @@ mod tests {
         fsm.on_success();
         assert!(!fsm.on_failure(FailureKind::WsWrite));
         assert_eq!(fsm.mode(), ProtocolMode::WsV2);
-    }
-
-    #[test]
-    fn connection_fsm_happy_path() {
-        let mut fsm = ConnectionFsm::new();
-        assert_eq!(
-            fsm.transition(ConnEvent::ResolveStarted),
-            ConnState::Resolving
-        );
-        assert_eq!(
-            fsm.transition(ConnEvent::ResolveOk),
-            ConnState::TcpConnecting
-        );
-        assert_eq!(
-            fsm.transition(ConnEvent::TcpConnected),
-            ConnState::TlsHandshaking
-        );
-        assert_eq!(fsm.transition(ConnEvent::TlsOk), ConnState::WsHandshaking);
-        assert_eq!(fsm.transition(ConnEvent::WsUpgradeOk), ConnState::Online);
-        assert!(fsm.is_online());
     }
 }

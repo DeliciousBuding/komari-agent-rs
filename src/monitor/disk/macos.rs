@@ -9,7 +9,8 @@ use crate::config::Config;
 
 const MNT_NOWAIT: i32 = 2;
 
-// struct statfs64 — Darwin 64-bit layout
+// struct statfs — Darwin 64-bit inode ABI (`sizeof == 2168`, matching
+// `getmntinfo$INODE64` on x86_64 and `getmntinfo` on aarch64).
 #[repr(C)]
 struct StatFs {
     f_bsize: u32,              // offset 0
@@ -28,12 +29,16 @@ struct StatFs {
     f_mntonname: [u8; 1024],   // offset 88
     f_mntfromname: [u8; 1024], // offset 1112
     f_flags_ext: u32,          // offset 2136
-    f_owner_ext: u32,          // offset 2140
-                               // total size = 2168 on macOS 14 x86_64
-                               // On arm64 it's similar with some padding differences
+    f_reserved: [u32; 7],      // offset 2140..2168 (28 bytes)
 }
 
+const _: () = assert!(std::mem::size_of::<StatFs>() == 2168);
+
 unsafe extern "C" {
+    #[cfg_attr(
+        all(target_os = "macos", not(target_arch = "aarch64")),
+        link_name = "getmntinfo$INODE64"
+    )]
     fn getmntinfo(mntbufp: *mut *mut StatFs, flags: i32) -> i32;
 }
 
@@ -134,7 +139,7 @@ pub fn collect(config: &Config) -> SmallVec<DiskInfo, MAX_DISKS> {
 
         let bs = mnt.f_bsize as u64;
         let total = mnt.f_blocks.saturating_mul(bs);
-        let used = (mnt.f_blocks - mnt.f_bavail).saturating_mul(bs);
+        let used = mnt.f_blocks.saturating_sub(mnt.f_bavail).saturating_mul(bs);
 
         // Copy mountpoint into inline storage
         let mp_b = mp_str.as_bytes();

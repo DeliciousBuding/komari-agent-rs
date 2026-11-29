@@ -113,7 +113,7 @@ fn detect_nvidia_smi_csv() -> Result<SmallVec<GpuInfo, MAX_GPUS>, GpuDetectErr> 
             .map(|v| (v * 1_048_576.0) as u64)
             .unwrap_or(0);
         let utilization: f64 = fields[3].parse().unwrap_or(0.0);
-        let temperature: u64 = fields[4].parse::<f64>().map(|v| v as u64).unwrap_or(0);
+        let temperature: f64 = super::parse_temperature(fields[4]);
 
         gpus.push(GpuInfo {
             name,
@@ -162,7 +162,7 @@ fn detect_rocm_smi() -> Result<SmallVec<GpuInfo, MAX_GPUS>, GpuDetectErr> {
     let mut current_mem_total: u64 = 0;
     let mut current_mem_used: u64 = 0;
     let mut current_util: f64 = 0.0;
-    let mut current_temp: u64 = 0;
+    let mut current_temp: f64 = 0.0;
     let mut in_card = false;
 
     for line in stdout.lines() {
@@ -179,7 +179,7 @@ fn detect_rocm_smi() -> Result<SmallVec<GpuInfo, MAX_GPUS>, GpuDetectErr> {
             current_mem_total = 0;
             current_mem_used = 0;
             current_util = 0.0;
-            current_temp = 0;
+            current_temp = 0.0;
             continue;
         }
 
@@ -218,7 +218,7 @@ fn detect_rocm_smi() -> Result<SmallVec<GpuInfo, MAX_GPUS>, GpuDetectErr> {
         } else if let Some(val) =
             extract_json_string_value(trimmed, "Temperature (Sensor junction) (C)")
         {
-            current_temp = val.trim_end_matches('C').trim().parse().unwrap_or(0);
+            current_temp = super::parse_temperature(val);
         }
     }
 
@@ -325,7 +325,7 @@ fn detect_sysfs_drm_at(root: &Path) -> Result<SmallVec<GpuInfo, MAX_GPUS>, GpuDe
             memory_total: 0,
             memory_used: 0,
             utilization: 0.0,
-            temperature: 0,
+            temperature: 0.0,
             vendor_id,
             device_id,
         };
@@ -347,7 +347,7 @@ fn detect_sysfs_drm_at(root: &Path) -> Result<SmallVec<GpuInfo, MAX_GPUS>, GpuDe
                 .unwrap_or(0.0);
             info.memory_total = read_sysfs_u64(&device_path.join("mem_info_vram_total"));
             info.memory_used = read_sysfs_u64(&device_path.join("mem_info_vram_used"));
-            info.temperature = read_amd_temperature(&device_path);
+            info.temperature = read_amd_temperature(&device_path) as f64;
         }
         gpus.push(info).map_err(|_| GpuDetectErr::TooManyGpus)?;
     }
@@ -449,7 +449,7 @@ fn detect_lspci() -> Result<SmallVec<GpuInfo, MAX_GPUS>, GpuDetectErr> {
             memory_total: 0,
             memory_used: 0,
             utilization: 0.0,
-            temperature: 0,
+            temperature: 0.0,
             vendor_id: 0,
             device_id: 0,
         })
@@ -580,7 +580,7 @@ mod tests {
         assert_eq!(gpu.utilization, 42.0);
         assert_eq!(gpu.memory_total, 8_589_934_592);
         assert_eq!(gpu.memory_used, 1_073_741_824);
-        assert_eq!(gpu.temperature, 62);
+        assert_eq!(gpu.temperature, 62.0);
     }
 
     #[test]
@@ -611,12 +611,12 @@ mod tests {
         assert_eq!(gpus[0].utilization, 0.0);
         assert_eq!(gpus[0].memory_total, 0);
         assert_eq!(gpus[0].memory_used, 0);
-        assert_eq!(gpus[0].temperature, 51);
+        assert_eq!(gpus[0].temperature, 51.0);
         fixture.write("card0/device/gpu_busy_percent", "101");
         fixture.write("card0/device/hwmon/hwmon0/temp3_label", "junction");
         fixture.write("card0/device/hwmon/hwmon0/temp3_input", "70000");
         let gpus = detect_sysfs_drm_at(&fixture.0).unwrap();
         assert_eq!(gpus[0].utilization, 0.0);
-        assert_eq!(gpus[0].temperature, 70);
+        assert_eq!(gpus[0].temperature, 70.0);
     }
 }

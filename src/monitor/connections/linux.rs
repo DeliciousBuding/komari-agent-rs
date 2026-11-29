@@ -2,8 +2,8 @@
 // of the cross-platform MetricErr contract but not exercised on every build.
 #![allow(dead_code)]
 
-use std::fs;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::process::Command;
 
 use crate::monitor::run_with_timeout;
@@ -86,10 +86,53 @@ fn count_via_subprocess(args: &[&str]) -> Option<u32> {
     Some(lines)
 }
 
-/// Count newlines in `path`, subtract 1 for the header line.
+/// Count newlines in `path` using a fixed stack buffer (no whole-table heap
+/// allocation on high-connection hosts), subtracting 1 for the header line.
 /// Returns 0 when the file is empty or contains only the header.
 fn count_entries(path: &str) -> Result<u32, MetricErr> {
-    let data = fs::read(path)?;
-    let newlines = data.iter().filter(|&&b| b == b'\n').count() as u32;
-    Ok(if newlines > 0 { newlines - 1 } else { 0 })
+    let mut file = File::open(path)?;
+    let mut buf = [0u8; 8192];
+    let mut newlines: u32 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if b == b'\n' {
+                newlines = newlines.saturating_add(1);
+            }
+        }
+    }
+    Ok(newlines.saturating_sub(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn count_entries_streams_header_and_large_tables() {
+        let path = std::env::temp_dir().join(format!(
+            "komari-conn-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(count_entries(path.to_str().unwrap()).unwrap(), 0);
+
+        std::fs::write(&path, b"  sl  local_address rem_address\n").unwrap();
+        assert_eq!(count_entries(path.to_str().unwrap()).unwrap(), 0);
+
+        {
+            let mut f = File::create(&path).unwrap();
+            writeln!(f, "header").unwrap();
+            for i in 0..500 {
+                writeln!(f, "{i:4}: 0100007F:0035 00000000:0000 0A").unwrap();
+            }
+        }
+        assert_eq!(count_entries(path.to_str().unwrap()).unwrap(), 500);
+        let _ = std::fs::remove_file(&path);
+    }
 }
