@@ -9,6 +9,7 @@
 // are part of the self-contained struct layout and not read directly.
 #![allow(dead_code)]
 
+use std::borrow::Cow;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -164,6 +165,31 @@ fn matches_patterns(mp: &str, patterns: &[String]) -> bool {
     patterns.iter().any(|p| mp.starts_with(p.as_str()))
 }
 
+/// Decode the four characters escaped by Linux `show_vfsmnt` for the mount path.
+fn decode_mountpoint(path: &str) -> Cow<'_, str> {
+    let Some((prefix, tail)) = path.split_once('\\') else {
+        return Cow::Borrowed(path);
+    };
+    let mut decoded = String::with_capacity(path.len());
+    decoded.push_str(prefix);
+    for part in tail.split('\\') {
+        let ch = match part.get(..3) {
+            Some("040") => ' ',
+            Some("011") => '\t',
+            Some("012") => '\n',
+            Some("134") => '\\',
+            _ => {
+                decoded.push('\\');
+                decoded.push_str(part);
+                continue;
+            }
+        };
+        decoded.push(ch);
+        decoded.push_str(&part[3..]);
+    }
+    Cow::Owned(decoded)
+}
+
 // ── statfs helper ─────────────────────────────────────────────────────────────
 
 /// Call `statfs` on `path` and return `(total_bytes, used_bytes)`, or `None`
@@ -210,7 +236,7 @@ fn collect_mounts(
             Err(_) => continue,
         };
 
-        let mut parts = line.split_whitespace();
+        let mut parts = line.split([' ', '\t']).filter(|s| !s.is_empty());
         let dev = match parts.next() {
             Some(v) => v,
             None => continue,
@@ -224,6 +250,8 @@ fn collect_mounts(
             None => continue,
         };
 
+        let mountpoint = decode_mountpoint(mp);
+        let mp = mountpoint.as_ref();
         if !is_physical_mount(dev, mp, fs) {
             continue;
         }
@@ -355,6 +383,50 @@ mod tests {
         assert_eq!(disks.len(), 3);
         assert_eq!(aggregate(&disks), (200, 60));
         assert_eq!(disks[1].mountpoint(), "/full");
+    }
+
+    #[test]
+    fn escaped_mountpoint_reaches_statfs_and_disk_record() {
+        let root = std::env::temp_dir().join(format!("komari-disk-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("team data");
+        std::fs::create_dir(&dir).unwrap();
+        let mounts = b"/dev/test /mnt/team\\040data ext4 rw 0 0\n";
+        let mut paths = Vec::new();
+        let disks = collect_mounts(&mounts[..], &Config::default(), |mp| {
+            // Map the synthetic /mnt tree into the fixture without mounting anything.
+            let path = root.join(mp.strip_prefix("/mnt/").unwrap());
+            let usage = statfs_usage(path.to_str().unwrap());
+            paths.push(path);
+            usage
+        });
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+        assert_eq!((paths, disks.len()), (vec![dir], 1));
+        assert_eq!(disks[0].mountpoint(), "/mnt/team data");
+        assert_eq!(disks[0].fs_type(), "ext4");
+        assert!(disks[0].total > 0);
+    }
+
+    #[test]
+    fn mount_filters_use_decoded_paths_and_escapes_are_not_recursive() {
+        let mounts = concat!(
+            "/dev/test /mnt/tab\\011line\\012slash\\134040 ext4 rw 0 0\n",
+            "/dev/test /mnt/plain ext4 rw 0 0\n",
+            "/dev/other /mnt/non\u{a0}breaking\rspace ext4 rw 0 0\n",
+        );
+        let decoded = "/mnt/tab\tline\nslash\\040";
+        let mut config = Config::default();
+        config.exclude_mountpoints.push(decoded.into());
+        let disks = collect_mounts(mounts.as_bytes(), &config, |_| Some((20, 5)));
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0].mountpoint(), "/mnt/plain");
+        assert_eq!(disks[1].mountpoint(), "/mnt/non\u{a0}breaking\rspace");
+
+        config.include_mountpoints.push(decoded.into());
+        let disks = collect_mounts(mounts.as_bytes(), &config, |_| Some((20, 5)));
+        assert_eq!(disks.len(), 1);
+        assert_eq!(disks[0].mountpoint(), decoded);
     }
 
     #[test]
