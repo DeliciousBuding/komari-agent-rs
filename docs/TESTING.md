@@ -21,7 +21,7 @@ PR CI checks individual features, runs tests on Linux, Windows and both macOS ar
 | Processes | Timeout, inherited pipes, large stdin/both output streams, output cap, exit code, Unicode, spawn errors and descendant cleanup |
 | NIC selection | Go prefix/include/exclude priority, whole-name globs, Unicode/classes; Windows aliases, inactive counters, NDIS/LUID de-duplication, `MIB_IF_ROW2` and `IP_ADAPTER_ADDRESSES` SDK offsets, counter-reset saturation |
 | Linux CPU | ARM IDs/heterogeneous names, topology, guest accounting, checked jiffy/meminfo overflow, `HOST_PROC` uptime, streaming `/proc/net/*` counts and successful-read caching |
-| Linux disk/GPU | Synthetic mount/stat data and sysfs trees, decimal NVIDIA temperatures, no production mounts or GPU requirement |
+| Linux disk/GPU | Synthetic mount tables, decoded paths passed to `statfs` on temporary directories, mount filters and device deduplication, synthetic sysfs trees and decimal NVIDIA temperatures |
 | Updates | API formatting, exact assets/checksums, HTTPS redirects, authentication stripping, framing/caps and rollback |
 | Authenticated control | Endpoint-bound auto-discovery persistence, capability gates, stable version selectors, file metadata, enumeration budget, serialized upload merge/commit, terminal control frames/heartbeat/fixed retention/idle limits, and structured permanent-reject status handling |
 | DNS | Connected UDP peer binding, random txid, QR/OPCODE/question/owner/CNAME validation, compression pointer loop rejection and deterministic fuzzing |
