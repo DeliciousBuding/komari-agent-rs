@@ -864,15 +864,10 @@ mod tests {
     #[test]
     fn repeated_abort_does_not_extend_fixed_retention_deadline_and_reattach_preserves_pty() {
         let pty_state = Arc::new(Mutex::new(MockPtyState::default()));
-        let timings = SessionTimings {
-            poll_timeout: Duration::from_millis(5),
-            idle_timeout: Duration::from_secs(60),
-            retention: Duration::from_millis(120),
-            ping_interval: Duration::from_secs(30),
-            read_wait: Duration::from_secs(75),
-        };
-        let mut session =
-            TerminalSession::from_terminal(Box::new(MockPty(Arc::clone(&pty_state))), timings);
+        let mut session = TerminalSession::from_terminal(
+            Box::new(MockPty(Arc::clone(&pty_state))),
+            SessionTimings::default(),
+        );
 
         // First connection receives `abort`, then drops unexpectedly.
         let mut ws1 = MockWs::new(vec![
@@ -884,8 +879,9 @@ mod tests {
             other => panic!("expected Detached, got {other:?}"),
         };
 
-        // Reattach same PTY and send another `abort`: deadline must NOT move forward.
-        std::thread::sleep(Duration::from_millis(30));
+        // A freshly computed deadline would now differ even within the same clock tick.
+        // Reattaching and receiving another abort must preserve the first one.
+        session.timings.retention += Duration::from_secs(60);
         let mut ws2 = MockWs::new(vec![
             Ok(Some(WsMessage::Text(br#"{"type":"abort"}"#.to_vec()))),
             Ok(Some(WsMessage::Close)),
