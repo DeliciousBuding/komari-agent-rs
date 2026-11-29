@@ -48,6 +48,9 @@ const CONTROL_POLL_INTERVAL: Duration = Duration::from_secs(1);
 struct V2EventBus {
     pending_acks: Vec<String>,
     seen: Vec<String>,
+    /// Event IDs currently being dispatched by either the report tick loop or
+    /// the pull thread, preventing duplicate concurrent execution before ack.
+    in_flight: Vec<String>,
 }
 
 impl V2EventBus {
@@ -66,6 +69,38 @@ impl V2EventBus {
         }
         self.seen.push(id.to_string());
         false
+    }
+
+    /// Atomically claim `id` for dispatch. Returns `false` if already seen
+    /// (in which case it re-queues an idempotent ack) or already `in_flight`.
+    fn try_claim(&mut self, id: &str) -> bool {
+        if id.is_empty() {
+            return true;
+        }
+        if self.seen.iter().any(|s| s == id) {
+            self.pending_acks.push(id.to_string());
+            return false;
+        }
+        if self.in_flight.iter().any(|s| s == id) {
+            return false;
+        }
+        self.in_flight.push(id.to_string());
+        true
+    }
+
+    /// Complete an in-flight claim: mark `seen` + queue ack if accepted, or
+    /// release the claim so a subsequent delivery can retry if saturated.
+    fn finish_claim(&mut self, id: &str, accepted: bool) {
+        if id.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.in_flight.iter().position(|s| s == id) {
+            self.in_flight.remove(pos);
+        }
+        if accepted {
+            self.mark_seen(id);
+            self.pending_acks.push(id.to_string());
+        }
     }
 
     fn drain_acks(&mut self) -> Vec<String> {
@@ -518,6 +553,14 @@ fn process_v2_response_events(
     dial: &crate::proxy::Dialer,
     tls_cfg: &Arc<rustls::ClientConfig>,
 ) {
+    process_v2_response_events_with(body, bus, |ev| dispatch_v2_event(ev, config, dial, tls_cfg));
+}
+
+fn process_v2_response_events_with(
+    body: &[u8],
+    bus: &Arc<Mutex<V2EventBus>>,
+    mut dispatch: impl FnMut(&str) -> bool,
+) {
     let text = match std::str::from_utf8(body) {
         Ok(t) => t,
         Err(_) => return,
@@ -532,25 +575,19 @@ fn process_v2_response_events(
     if events.is_empty() {
         return;
     }
-    let mut fresh = Vec::new();
+    let mut claimed = Vec::new();
     if let Ok(mut b) = bus.lock() {
         for ev in &events {
             let id = super::task::extract_json_string(ev.as_bytes(), "id").unwrap_or_default();
-            if b.seen.iter().any(|s| s == &id) && !id.is_empty() {
-                // Already accepted earlier: re-ack idempotently without re-dispatching.
-                b.pending_acks.push(id);
-                continue;
+            if b.try_claim(&id) {
+                claimed.push((id, ev.clone()));
             }
-            fresh.push((id, ev.clone()));
         }
     }
-    for (id, ev) in fresh {
-        if dispatch_v2_event(&ev, config, dial, tls_cfg)
-            && !id.is_empty()
-            && let Ok(mut b) = bus.lock()
-        {
-            b.mark_seen(&id);
-            b.pending_acks.push(id);
+    for (id, ev) in claimed {
+        let accepted = dispatch(&ev);
+        if let Ok(mut b) = bus.lock() {
+            b.finish_claim(&id, accepted);
         }
     }
 }
@@ -1001,10 +1038,17 @@ fn establish_terminal_session(
     let mut deadline = Instant::now() + crate::terminal::DISCONNECTED_RETENTION;
 
     loop {
-        if Instant::now() >= deadline {
-            eprintln!("[komari] terminal session {safe_id}: retention deadline reached");
-            return;
-        }
+        let effective_deadline = match session {
+            Some(ref live) => deadline.min(live.expiry_deadline()),
+            None => deadline,
+        };
+        let remaining = match effective_deadline.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() => rem,
+            _ => {
+                eprintln!("[komari] terminal session {safe_id}: retention deadline reached");
+                return;
+            }
+        };
         if let Some(ref mut live) = session
             && !live.poll_detached_alive()
         {
@@ -1012,12 +1056,13 @@ fn establish_terminal_session(
             return;
         }
 
+        let dial_timeout = Duration::from_secs(30).min(remaining);
         let mut ws = match WsConnection::connect(
             endpoint,
             &path,
             token,
             Arc::clone(tls_cfg),
-            Duration::from_secs(30),
+            dial_timeout,
             extra_headers,
             dial,
             !disable_compression,
@@ -1388,12 +1433,91 @@ mod tests {
     }
 
     #[test]
-    fn terminal_request_with_nul_id_never_panics_and_sanitizes_logs() {
+    fn event_bus_dedups_within_batch_and_across_concurrent_threads() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Same ID appearing twice in one batch dispatches exactly once.
+        let bus = Arc::new(Mutex::new(V2EventBus::default()));
+        let body = br#"{"jsonrpc":"2.0","result":{"events":[{"id":"dup-1","method":"agent.exec","params":{}},{"id":"dup-1","method":"agent.exec","params":{}}]}}"#;
+        let count = Arc::new(AtomicUsize::new(0));
+        process_v2_response_events_with(body, &bus, |_| {
+            count.fetch_add(1, AtomicOrdering::SeqCst);
+            true
+        });
+        assert_eq!(count.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(bus.lock().unwrap().drain_acks(), vec!["dup-1".to_string()]);
+
+        // 2. Concurrent report + pull threads receiving the same un-acked ID
+        //    must still execute the side effect exactly once.
+        let bus2 = Arc::new(Mutex::new(V2EventBus::default()));
+        let body2 =
+            br#"{"jsonrpc":"2.0","result":{"events":[{"id":"race-1","method":"agent.exec","params":{}}]}}"#;
+        let dispatches = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(2));
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let b = Arc::clone(&bus2);
+            let d = Arc::clone(&dispatches);
+            let s = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                s.wait();
+                process_v2_response_events_with(body2, &b, |_| {
+                    d.fetch_add(1, AtomicOrdering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(25));
+                    true
+                });
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(dispatches.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(
+            bus2.lock().unwrap().drain_acks(),
+            vec!["race-1".to_string()]
+        );
+
+        // 3. Saturated rejection releases in_flight so a retry succeeds.
+        let bus3 = Arc::new(Mutex::new(V2EventBus::default()));
+        let body3 =
+            br#"{"jsonrpc":"2.0","result":{"events":[{"id":"retry-1","method":"agent.file","params":{}}]}}"#;
+        process_v2_response_events_with(body3, &bus3, |_| false);
+        assert!(bus3.lock().unwrap().drain_acks().is_empty());
+        let mut accepted_count = 0;
+        process_v2_response_events_with(body3, &bus3, |_| {
+            accepted_count += 1;
+            true
+        });
+        assert_eq!(accepted_count, 1);
+        assert_eq!(
+            bus3.lock().unwrap().drain_acks(),
+            vec!["retry-1".to_string()]
+        );
+    }
+
+    #[cfg(feature = "terminal")]
+    #[test]
+    fn terminal_request_with_nul_id_spawns_real_worker_without_panic_and_releases_slot() {
         assert_eq!(sanitize_log_id("abc\0def\n\x1b[31m"), "abc?def??[31m");
+
+        // Bind a local listener that immediately closes the socket (no TLS),
+        // exercising the real `http_only: false` -> `Builder::spawn` path.
+        // With `disable_web_ssh: true` the worker exits cleanly on dial failure
+        // and MUST release the slot in `active_terminal_ids`.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+
+        let nul_id = format!("req\0nul-{}", std::process::id());
         let config = Config {
-            endpoint: "https://127.0.0.1:1".into(),
+            endpoint: format!("https://127.0.0.1:{}", addr.port()),
             token: "tok".into(),
-            http_only: true,
+            http_only: false,
+            disable_web_ssh: true,
             ..Config::default()
         };
         let tls = Arc::new(
@@ -1402,7 +1526,21 @@ mod tests {
                 .with_no_client_auth(),
         );
         let dial = crate::proxy::Dialer::from_config(&config);
-        handle_terminal_request(&config, &dial, &tls, "req\0with\0nul");
+        handle_terminal_request(&config, &dial, &tls, &nul_id);
+
+        // Wait for the spawned worker to exit and release its slot.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !active_terminal_ids().lock().unwrap().contains(&nul_id) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !active_terminal_ids().lock().unwrap().contains(&nul_id),
+            "terminal worker did not release session slot"
+        );
+        let _ = server.join();
     }
 
     #[cfg(feature = "terminal")]

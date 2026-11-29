@@ -347,7 +347,7 @@ fn detect_sysfs_drm_at(root: &Path) -> Result<SmallVec<GpuInfo, MAX_GPUS>, GpuDe
                 .unwrap_or(0.0);
             info.memory_total = read_sysfs_u64(&device_path.join("mem_info_vram_total"));
             info.memory_used = read_sysfs_u64(&device_path.join("mem_info_vram_used"));
-            info.temperature = read_amd_temperature(&device_path) as f64;
+            info.temperature = read_amd_temperature(&device_path);
         }
         gpus.push(info).map_err(|_| GpuDetectErr::TooManyGpus)?;
     }
@@ -368,11 +368,11 @@ fn read_sysfs_u64(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn read_amd_temperature(device: &Path) -> u64 {
+fn read_amd_temperature(device: &Path) -> f64 {
     let Ok(hwmons) = fs::read_dir(device.join("hwmon")) else {
-        return 0;
+        return 0.0;
     };
-    let mut fallback = 0;
+    let mut fallback = 0.0;
     for hwmon in hwmons.flatten() {
         let Ok(files) = fs::read_dir(hwmon.path()) else {
             continue;
@@ -389,17 +389,18 @@ fn read_amd_temperature(device: &Path) -> u64 {
             if sensor.is_empty() || !sensor.bytes().all(|b| b.is_ascii_digit()) {
                 continue;
             }
-            let temperature = read_sysfs_u64(&file.path()) / 1000;
-            if temperature == 0 {
+            let milli = read_sysfs_u64(&file.path());
+            if milli == 0 {
                 continue;
             }
+            let temperature = (milli as f64) / 1000.0;
             let label = fs::read_to_string(hwmon.path().join(format!("temp{sensor}_label")))
                 .unwrap_or_default()
                 .to_lowercase();
             if label.contains("junction") || label.contains("edge") {
                 return temperature;
             }
-            if fallback == 0 {
+            if fallback == 0.0 {
                 fallback = temperature;
             }
         }
@@ -580,7 +581,7 @@ mod tests {
         assert_eq!(gpu.utilization, 42.0);
         assert_eq!(gpu.memory_total, 8_589_934_592);
         assert_eq!(gpu.memory_used, 1_073_741_824);
-        assert_eq!(gpu.temperature, 62.0);
+        assert_eq!(gpu.temperature, 62.5);
     }
 
     #[test]

@@ -283,7 +283,13 @@ fn encode_report(
     // counter never produces a ~u64::MAX wraparound spike.
     let current_iface_totals: Vec<(String, u64, u64)> = net_entries
         .iter()
-        .map(|ni| (ni.name().to_string(), ni.total_up, ni.total_down))
+        .map(|ni| {
+            #[cfg(windows)]
+            let key = format!("luid:{:016x}", ni.luid);
+            #[cfg(not(windows))]
+            let key = ni.name().to_string();
+            (key, ni.total_up, ni.total_down)
+        })
         .collect();
     if let Some(ref mut ns) = monitor.netstatic {
         if monitor.net_total_ready {
@@ -544,5 +550,17 @@ mod tests {
         // Counter reset on eth0 saturates to 0 rather than wrapping near u64::MAX.
         let reset = vec![("eth0".to_string(), 100, 50)];
         assert_eq!(compute_netstatic_deltas(&prev, &reset), (0, 0));
+
+        // Distinct Windows LUID keys keep two long-named adapters (that truncate
+        // to the same 15-byte display name) completely isolated even when reordered.
+        let win_prev = vec![
+            ("luid:0000000000000001".to_string(), 200, 100),
+            ("luid:0000000000000002".to_string(), 2000, 1000),
+        ];
+        let win_curr = vec![
+            ("luid:0000000000000002".to_string(), 2400, 1300),
+            ("luid:0000000000000001".to_string(), 275, 150),
+        ];
+        assert_eq!(compute_netstatic_deltas(&win_prev, &win_curr), (475, 350));
     }
 }

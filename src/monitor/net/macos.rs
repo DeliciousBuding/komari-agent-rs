@@ -104,6 +104,9 @@ struct IfData {
                          // remaining fields (recvtiming, xmittiming, lastchange) not needed
 }
 
+const _: () = assert!(std::mem::offset_of!(IfData, ifi_ibytes) == 40);
+const _: () = assert!(std::mem::offset_of!(IfData, ifi_obytes) == 44);
+
 use crate::monitor::ip::macos::IfAddrs;
 use crate::monitor::ip::macos::{freeifaddrs, getifaddrs};
 
@@ -157,12 +160,14 @@ pub fn collect(config: &Config, prev: &mut PrevNetSnapshot) -> SmallVec<NetInfo,
             continue;
         }
 
-        // Only AF_LINK entries carry if_data with byte counters
+        // Only AF_LINK entries carry if_data with byte counters.
+        // Darwin sockaddr layout is `[u8 sa_len, u8 sa_family, ...]`; reading
+        // `sa_family` as u16 from offset 0 mixes `sa_len` into the value.
         if ifa.ifa_addr.is_null() {
             cur = ifa.ifa_next;
             continue;
         }
-        let family = unsafe { (*(ifa.ifa_addr)).sa_family as u16 };
+        let family = unsafe { *(ifa.ifa_addr as *const u8).add(1) } as u16;
         if family != AF_LINK {
             cur = ifa.ifa_next;
             continue;

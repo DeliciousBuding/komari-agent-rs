@@ -244,14 +244,21 @@ impl TerminalSession {
         self.retention_deadline
     }
 
+    /// Earliest hard expiry for this session (min of user-idle deadline and
+    /// active detached retention deadline). Used by the reconnect loop to bound
+    /// synchronous dial/handshake timeouts.
+    pub(crate) fn expiry_deadline(&self) -> Instant {
+        let idle_deadline = self.last_user_activity + self.timings.idle_timeout;
+        match self.retention_deadline {
+            Some(ret) => ret.min(idle_deadline),
+            None => idle_deadline,
+        }
+    }
+
     /// True if the session has exceeded either its 30-minute user-idle budget
     /// or its fixed 5-minute detached retention deadline.
     pub(crate) fn is_expired(&self) -> bool {
-        let now = Instant::now();
-        if now.saturating_duration_since(self.last_user_activity) >= self.timings.idle_timeout {
-            return true;
-        }
-        self.retention_deadline.is_some_and(|d| now >= d)
+        Instant::now() >= self.expiry_deadline()
     }
 
     /// Drain any pending PTY output while detached so the child process does
@@ -908,28 +915,47 @@ mod tests {
         let pty_state = Arc::new(Mutex::new(MockPtyState::default()));
         let timings = SessionTimings {
             poll_timeout: Duration::from_millis(5),
-            idle_timeout: Duration::from_millis(50),
+            idle_timeout: Duration::from_millis(80),
             retention: Duration::from_secs(5),
-            ping_interval: Duration::from_millis(10),
+            ping_interval: Duration::from_millis(20),
             read_wait: Duration::from_secs(5),
         };
         let mut session =
             TerminalSession::from_terminal(Box::new(MockPty(Arc::clone(&pty_state))), timings);
-        let mut incoming = Vec::new();
-        for i in 0..30 {
-            incoming.push(Ok(Some(WsMessage::Ping(vec![i]))));
-            incoming.push(Ok(Some(WsMessage::Text(
-                format!(r#"{{"type":"heartbeat","id":"h{i}"}}"#).into_bytes(),
-            ))));
-        }
-        let mut ws = MockWs::new(incoming);
-        // Pace incoming messages slightly past idle_timeout by sleeping before attach.
-        std::thread::sleep(Duration::from_millis(60));
+        // Deliver Ping and JSON heartbeat frames *before* idle_timeout elapses,
+        // then time out on subsequent reads so keepalives are genuinely handled
+        // while the original idle deadline still expires on schedule.
+        let mut ws = MockWs::new(vec![
+            Ok(Some(WsMessage::Ping(b"p1".to_vec()))),
+            Ok(Some(WsMessage::Text(
+                br#"{"type":"heartbeat","id":"h1"}"#.to_vec(),
+            ))),
+            Err(WsErr::Io("timed out".into())),
+            Ok(Some(WsMessage::Ping(b"p2".to_vec()))),
+            Ok(Some(WsMessage::Text(
+                br#"{"type":"heartbeat","id":"h2"}"#.to_vec(),
+            ))),
+        ]);
+        let start = Instant::now();
         let outcome = session.attach_transport(&mut ws).unwrap();
+        let elapsed = start.elapsed();
         assert_eq!(outcome, AttachOutcome::Terminated);
+        assert!(
+            elapsed >= Duration::from_millis(70),
+            "terminated too early: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "idle timeout was extended: {elapsed:?}"
+        );
+        assert_eq!(ws.sent_pongs, vec![b"p1".to_vec(), b"p2".to_vec()]);
         assert_eq!(
-            ws.sent_text.last().map(String::as_str),
-            Some(r#"{"type":"terminate"}"#)
+            ws.sent_text,
+            vec![
+                r#"{"type":"heartbeat","id":"h1"}"#,
+                r#"{"type":"heartbeat","id":"h2"}"#,
+                r#"{"type":"terminate"}"#,
+            ]
         );
     }
 

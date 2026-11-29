@@ -1198,7 +1198,8 @@ fn upload_stream(
             if map.len() >= MAX_UPLOAD_SESSIONS {
                 return Err(FileErr::Invalid("too many active upload sessions"));
             }
-            let stage = upload_part_path(&target, &id);
+            let seq = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let stage = stage_path(&target, &format!("upload-{id}-{seq}.part"));
             if let Some(parent) = stage.parent() {
                 fs::create_dir_all(parent)?;
             }
@@ -1308,11 +1309,12 @@ fn upload_stream(
 
 /// Merge a verified chunk file into the upload staging file while holding the
 /// per-session I/O lock so concurrent commits or duplicate retries can never
-/// race or mutate an already-committed target inode.
+/// race, mutate an already-committed target inode, or corrupt a recreated
+/// session that reused the same `upload_id`.
 fn merge_upload_chunk(
     id: &str,
     stage: &Path,
-    io_lock: &Mutex<()>,
+    io_lock: &Arc<Mutex<()>>,
     chunk_stage: &Path,
     index: u64,
     offset: u64,
@@ -1327,6 +1329,7 @@ fn merge_upload_chunk(
             .map_err(|_| FileErr::Invalid("upload state unavailable"))?;
         let state = map
             .get(id)
+            .filter(|s| Arc::ptr_eq(&s.io_lock, io_lock))
             .ok_or(FileErr::Invalid("upload session was cancelled"))?;
         if state.received.contains(&index) {
             // Chunk already merged by an earlier delivery; treat retry as
@@ -1349,6 +1352,7 @@ fn merge_upload_chunk(
         .map_err(|_| FileErr::Invalid("upload state unavailable"))?;
     let state = map
         .get_mut(id)
+        .filter(|s| Arc::ptr_eq(&s.io_lock, io_lock))
         .ok_or(FileErr::Invalid("upload session was cancelled"))?;
     state.received.insert(index);
     state.updated_at = Instant::now();
@@ -1380,6 +1384,7 @@ fn upload_commit(args: &[u8]) -> Result<Vec<u8>, FileErr> {
     prune_uploads(&mut map);
     let state = map
         .get(&id)
+        .filter(|s| Arc::ptr_eq(&s.io_lock, &io_lock))
         .ok_or(FileErr::Invalid("unknown upload session"))?;
     let path = resolve_path(&path_arg(args, "path"));
     ensure_not_root(&path)?;
@@ -2165,6 +2170,40 @@ mod tests {
         // Late chunk merge after commit must be rejected and leave target untouched.
         assert!(merge_upload_chunk(&id, &stage, &io_lock, &chunk_retry, 0, 0, 7).is_err());
         assert_eq!(fs::read(&target).unwrap(), b"AAAAAAA");
+
+        // Even if a brand-new upload generation reuses the exact same upload_id,
+        // a stale chunk holding the previous generation's io_lock MUST be rejected
+        // and cannot pollute the new generation's stage or received set.
+        let stage_gen2 = root.join("stage-gen2.bin");
+        fs::write(&stage_gen2, b"").unwrap();
+        let io_lock_gen2 = Arc::new(Mutex::new(()));
+        uploads().lock().unwrap().insert(
+            id.clone(),
+            UploadState {
+                target: target.clone(),
+                stage: stage_gen2.clone(),
+                total: 7,
+                chunk_size: 7,
+                chunk_count: 1,
+                received: HashSet::new(),
+                canceled: Arc::new(AtomicBool::new(false)),
+                io_lock: Arc::clone(&io_lock_gen2),
+                updated_at: Instant::now(),
+            },
+        );
+        assert!(merge_upload_chunk(&id, &stage, &io_lock, &chunk_retry, 0, 0, 7).is_err());
+        assert!(
+            uploads()
+                .lock()
+                .unwrap()
+                .get(&id)
+                .unwrap()
+                .received
+                .is_empty(),
+            "stale generation chunk must not mark chunk received in new generation"
+        );
+        assert!(fs::read(&stage_gen2).unwrap().is_empty());
+        uploads().lock().unwrap().remove(&id);
 
         let _ = fs::remove_dir_all(root);
     }

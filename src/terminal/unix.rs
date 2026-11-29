@@ -66,7 +66,7 @@ unsafe extern "C" {
     fn ptsname(fd: c_int) -> *mut c_char;
     fn fork() -> c_int;
     fn setsid() -> c_int;
-    fn ioctl(fd: c_int, request: c_ulong, arg: *mut Winsize) -> c_int;
+    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
     fn dup2(oldfd: c_int, newfd: c_int) -> c_int;

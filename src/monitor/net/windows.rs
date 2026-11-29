@@ -11,6 +11,9 @@ use crate::config::Config;
 pub struct NetInfo {
     name_buf: [u8; 16],
     name_len: u8,
+    /// Stable Windows interface LUID used to key per-interface baselines even
+    /// when long display names truncate identically in `name_buf`.
+    pub luid: u64,
     pub up: u64,
     pub down: u64,
     pub total_up: u64,
@@ -235,6 +238,7 @@ fn collect_rows(
         let _ = out.push(NetInfo {
             name_buf,
             name_len,
+            luid: row.interface_luid,
             up,
             down,
             total_up: tx,

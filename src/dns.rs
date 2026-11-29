@@ -218,22 +218,16 @@ const DNS_TYPE_AAAA: u16 = 28; // IPv6 address
 const DNS_TYPE_CNAME: u16 = 5;
 const DNS_CLASS_IN: u16 = 1;
 
-fn random_txid() -> u16 {
-    if let Ok(key) = crate::crypto::ws_generate_key() {
-        return u16::from_be_bytes([key[0], key[1]]);
-    }
-    static COUNTER: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
-    let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u16)
-        .unwrap_or(0);
-    nanos ^ seq.wrapping_mul(0x9E37)
+fn random_txid() -> Result<u16, DnsErr> {
+    let mut bytes = [0u8; 2];
+    crate::crypto::fill_random(&mut bytes)?;
+    Ok(u16::from_be_bytes(bytes))
 }
 
 /// Build a raw DNS query packet with a CSPRNG transaction ID.
 pub fn build_dns_query(host: &str, qtype: u16) -> Vec<u8> {
-    build_dns_query_with_id(host, qtype, random_txid())
+    let txid = random_txid().unwrap_or(0x4242);
+    build_dns_query_with_id(host, qtype, txid)
 }
 
 fn build_dns_query_with_id(host: &str, qtype: u16, txid: u16) -> Vec<u8> {
@@ -465,14 +459,10 @@ fn parse_dns_response_inner(
         return Ok(Vec::new());
     }
 
-    // Track allowed owner names (starts with the queried host; expands via CNAME).
-    let mut allowed_owners: Vec<String> = match &expected {
-        Some((_, host, _)) => vec![host.clone()],
-        None => Vec::new(),
-    };
-
-    // -- Parse answer section --
-    let mut addrs: Vec<SocketAddr> = Vec::with_capacity(ancount.min(64));
+    // Collect CNAME edges and candidate A/AAAA records first so answers remain
+    // valid even when a resolver returns A/AAAA records before their CNAME.
+    let mut cnames: Vec<(String, String)> = Vec::new();
+    let mut candidates: Vec<(String, SocketAddr)> = Vec::with_capacity(ancount.min(64));
 
     for _ in 0..ancount {
         if pos >= response.len() {
@@ -500,15 +490,13 @@ fn parse_dns_response_inner(
             break;
         }
 
-        let owner_allowed = expected.is_none() || allowed_owners.iter().any(|n| n == &owner);
-        if aclass == DNS_CLASS_IN && owner_allowed {
+        if aclass == DNS_CLASS_IN {
             match atype {
                 DNS_TYPE_CNAME => {
                     if let Ok((target, _)) = decode_dns_name(response, pos)
-                        && allowed_owners.len() < 16
-                        && !allowed_owners.iter().any(|n| n == &target)
+                        && cnames.len() < 32
                     {
-                        allowed_owners.push(target);
+                        cnames.push((owner, target));
                     }
                 }
                 DNS_TYPE_A
@@ -521,7 +509,7 @@ fn parse_dns_response_inner(
                         response[pos + 2],
                         response[pos + 3],
                     );
-                    addrs.push(SocketAddr::V4(SocketAddrV4::new(ip, 0)));
+                    candidates.push((owner, SocketAddr::V4(SocketAddrV4::new(ip, 0))));
                 }
                 DNS_TYPE_AAAA
                     if rdlength == 16
@@ -532,7 +520,7 @@ fn parse_dns_response_inner(
                     let mut octets = [0u8; 16];
                     octets.copy_from_slice(&response[pos..pos + 16]);
                     let ip = std::net::Ipv6Addr::from(octets);
-                    addrs.push(SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, 0)));
+                    candidates.push((owner, SocketAddr::V6(SocketAddrV6::new(ip, 0, 0, 0))));
                 }
                 _ => {}
             }
@@ -540,6 +528,34 @@ fn parse_dns_response_inner(
 
         pos += rdlength;
     }
+
+    let addrs = match expected {
+        None => candidates.into_iter().map(|(_, a)| a).collect(),
+        Some((_, host, _)) => {
+            // Walk bounded CNAME chain rooted at the queried host.
+            let mut allowed_owners = vec![host];
+            for _ in 0..16 {
+                let mut grew = false;
+                for (src, dst) in &cnames {
+                    if allowed_owners.iter().any(|n| n == src)
+                        && !allowed_owners.iter().any(|n| n == dst)
+                        && allowed_owners.len() < 16
+                    {
+                        allowed_owners.push(dst.clone());
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+            candidates
+                .into_iter()
+                .filter(|(owner, _)| allowed_owners.iter().any(|n| n == owner))
+                .map(|(_, addr)| addr)
+                .collect()
+        }
+    };
 
     Ok(addrs)
 }
@@ -579,7 +595,7 @@ fn exchange_dns_query(
     port: u16,
     deadline: Instant,
 ) -> Result<Option<Vec<SocketAddr>>, DnsErr> {
-    let txid = random_txid();
+    let txid = random_txid()?;
     let query = build_dns_query_with_id(host, qtype, txid);
     socket.send(&query)?;
 
@@ -1406,6 +1422,44 @@ mod tests {
             let _ = parse_dns_response(&pkt);
             let _ = parse_dns_response_validated(&pkt, 0x1234, "example.com", DNS_TYPE_A);
         }
+
+        // Order-independent CNAME resolution: A record appearing BEFORE its CNAME
+        // must still resolve identically to CNAME-before-A.
+        let header_and_q: Vec<u8> = vec![
+            0x22, 0x33, // TXID
+            0x81, 0x80, // QR=1
+            0x00, 0x01, // QD=1
+            0x00, 0x02, // AN=2
+            0x00, 0x00, 0x00, 0x00, // NS/AR
+            0x03, b'w', b'w', b'w', 0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c',
+            b'o', b'm', 0x00, 0x00, 0x01, 0x00, 0x01,
+        ];
+        let target_name = [
+            0x03, b'c', b'd', b'n', 0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c',
+            b'o', b'm', 0x00,
+        ];
+        let mut cname_rr = vec![0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0, 0, 0, 60];
+        cname_rr.extend_from_slice(&(target_name.len() as u16).to_be_bytes());
+        cname_rr.extend_from_slice(&target_name);
+
+        let mut a_rr = target_name.to_vec();
+        a_rr.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 203, 0, 113, 9]);
+
+        let mut cname_first = header_and_q.clone();
+        cname_first.extend_from_slice(&cname_rr);
+        cname_first.extend_from_slice(&a_rr);
+
+        let mut a_first = header_and_q;
+        a_first.extend_from_slice(&a_rr);
+        a_first.extend_from_slice(&cname_rr);
+
+        let r1 = parse_dns_response_validated(&cname_first, 0x2233, "www.example.com", DNS_TYPE_A)
+            .unwrap();
+        let r2 =
+            parse_dns_response_validated(&a_first, 0x2233, "www.example.com", DNS_TYPE_A).unwrap();
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1, r2);
+        assert_eq!(r1[0].ip().to_string(), "203.0.113.9");
     }
 
     #[test]
