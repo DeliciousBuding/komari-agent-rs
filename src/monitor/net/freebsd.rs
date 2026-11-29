@@ -173,8 +173,8 @@ pub fn collect(config: &Config, prev: &mut PrevNetSnapshot) -> SmallVec<NetInfo,
                     (0, 0)
                 } else {
                     (
-                        (tx.wrapping_sub(ptx) as f64 / secs) as u64,
-                        (rx.wrapping_sub(prx) as f64 / secs) as u64,
+                        (tx.saturating_sub(ptx) as f64 / secs) as u64,
+                        (rx.saturating_sub(prx) as f64 / secs) as u64,
                     )
                 }
             }

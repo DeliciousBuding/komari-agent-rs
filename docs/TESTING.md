@@ -1,5 +1,5 @@
 # Testing
-Last updated: 2026-10-22
+Last updated: 2026-11-29
 
 CI is the primary validation path. Local development uses `cargo check --locked` and focused regressions; full release validation runs on the workflow matrix.
 
@@ -10,20 +10,21 @@ cargo test --locked --all-features
 cargo clippy --locked --all-features -- -D warnings
 ```
 
-CI checks individual feature builds, Linux and Windows tests, coverage, platform builds, binary size and RustSec advisories. Windows additionally runs `tests/installers.ps1` offline; it mocks download/task operations rather than changing a real installation.
+PR CI checks individual features, runs tests on Linux, Windows and both macOS architectures, and measures Linux test coverage. It builds all eight release variants and checks each binary against the strict 2 MiB limit. Linux arm64 musl and FreeBSD x86_64 are cross-built. Windows also runs `tests/installers.ps1` offline under PowerShell 7 and 5.1 with mocked download and task operations. RustSec scans run weekly and on changes to `Cargo.lock` or the audit workflow.
 
 ## Regression coverage
 
 | Area | Cases |
 |---|---|
 | Protocol | v2 report envelope, nested event parameters, RPC errors, WS/HTTP fallback, HTTP-only, long intervals and permission gates |
-| JSON/config | UTF-8, escapes/surrogates, malformed fields, duplicate keys, bounded input/nesting and redacted diagnostics |
+| JSON/config | UTF-8, escapes/surrogates, malformed fields, duplicate keys, bounded input/nesting, precise GPU float encoding, deterministic fuzzing and redacted diagnostics |
 | Processes | Timeout, inherited pipes, large stdin/both output streams, output cap, exit code, Unicode, spawn errors and descendant cleanup |
-| NIC selection | Go prefix/include/exclude priority, whole-name globs, Unicode/classes; Windows aliases, inactive counters, NDIS/LUID de-duplication and SDK offsets |
-| Linux CPU | ARM IDs/heterogeneous names, topology, guest accounting and successful-read caching |
-| Linux disk/GPU | Synthetic mount/stat data and sysfs trees, no production mounts or GPU requirement |
+| NIC selection | Go prefix/include/exclude priority, whole-name globs, Unicode/classes; Windows aliases, inactive counters, NDIS/LUID de-duplication, `MIB_IF_ROW2` and `IP_ADAPTER_ADDRESSES` SDK offsets, counter-reset saturation |
+| Linux CPU | ARM IDs/heterogeneous names, topology, guest accounting, checked jiffy/meminfo overflow, `HOST_PROC` uptime, streaming `/proc/net/*` counts and successful-read caching |
+| Linux disk/GPU | Synthetic mount/stat data and sysfs trees, decimal NVIDIA temperatures, no production mounts or GPU requirement |
 | Updates | API formatting, exact assets/checksums, HTTPS redirects, authentication stripping, framing/caps and rollback |
-| Authenticated control | Auto-discovery persistence, capability gates, stable version selectors, file metadata, atomic operations, cancellation and loopback streaming lengths |
+| Authenticated control | Endpoint-bound auto-discovery persistence, capability gates, stable version selectors, file metadata, enumeration budget, serialized upload merge/commit, terminal control frames/heartbeat/fixed retention/idle limits, and structured permanent-reject status handling |
+| DNS | Connected UDP peer binding, random txid, QR/OPCODE/question/owner/CNAME validation, compression pointer loop rejection and deterministic fuzzing |
 | Persistence | Atomic replacement, failed replacement/locked Windows target, strict month/u64, Unix symlink referent safety |
 | WS reads | Partial header/length/payload across real socket timeouts, compressed continuations/control interleaving, message caps, reset/EOF/truncation classification |
 | TLS | Normal chain, wrong name, expiry, unknown issuer and all eight distrusted public keys |

@@ -76,19 +76,33 @@ struct IPAdapterUnicastAddress {
     _pad1: [u8; 0x20 - 0x18],           // iSockaddrLength + fields after
 }
 
-/// Minimal `IP_ADAPTER_ADDRESSES` for x64 Windows 10/11.
+/// Minimal `IP_ADAPTER_ADDRESSES_LH` for x64 Windows 10/11.
 /// Fields used: Next, FirstUnicastAddress, FriendlyName, IfType, OperStatus.
+///
+/// Exact x64 SDK (`um/IPTypes.h`) offsets:
+/// - `0x00` Length + IfIndex (8)
+/// - `0x08` Next (8)
+/// - `0x10` AdapterName (8)
+/// - `0x18` FirstUnicastAddress (8)
+/// - `0x20..0x48` FirstAnycast/Multicast/DnsServer/DnsSuffix/Description (5 * 8 = 40)
+/// - `0x48` FriendlyName (8)
+/// - `0x50` PhysicalAddress[8] (8)
+/// - `0x58` PhysicalAddressLength (4)
+/// - `0x5C` Flags (4)
+/// - `0x60` Mtu (4)
+/// - `0x64` IfType (4)
+/// - `0x68` OperStatus (4)
 #[repr(C)]
 struct IPAdapterAddresses {
     _pad0: [u8; 0x08],                           // Length + IfIndex (u64)
     next: *mut IPAdapterAddresses,               // offset 0x08
     _pad1: [u8; 0x18 - 0x10],                    // AdapterName (PSTR)
     first_unicast: *mut IPAdapterUnicastAddress, // offset 0x18
-    _pad2: [u8; 0x48 - 0x20],                    // several pointers + Description
+    _pad2: [u8; 0x48 - 0x20],                    // Anycast..Description
     friendly_name: *mut u16,                     // offset 0x48 (PWSTR)
-    _pad3: [u8; 0x68 - 0x50],                    // PhysicalAddress..Mtu
-    if_type: u32,                                // offset 0x68
-    oper_status: u32,                            // offset 0x6C
+    _pad3: [u8; 0x64 - 0x50],                    // PhysicalAddress[8] + Length + Flags + Mtu
+    if_type: u32,                                // offset 0x64
+    oper_status: u32,                            // offset 0x68
 }
 
 unsafe extern "system" {
@@ -478,4 +492,35 @@ fn extract_ipv6(s: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ip_adapter_addresses_layout_matches_x64_sdk() {
+        assert_eq!(std::mem::offset_of!(IPAdapterAddresses, next), 0x08);
+        assert_eq!(
+            std::mem::offset_of!(IPAdapterAddresses, first_unicast),
+            0x18
+        );
+        assert_eq!(
+            std::mem::offset_of!(IPAdapterAddresses, friendly_name),
+            0x48
+        );
+        assert_eq!(std::mem::offset_of!(IPAdapterAddresses, if_type), 0x64);
+        assert_eq!(std::mem::offset_of!(IPAdapterAddresses, oper_status), 0x68);
+    }
+
+    #[test]
+    fn ip_from_nic_excludes_loopback_and_reads_non_loopback() {
+        let (v4, _v6) = ip_from_nic(&[], &[]);
+        if let Some(ref addr) = v4 {
+            assert_ne!(
+                addr, "127.0.0.1",
+                "loopback adapter must never be selected as host NIC IP"
+            );
+        }
+    }
 }

@@ -3,12 +3,12 @@
 // system_profiler → pciconf, with unsupported paths omitted by target.
 // Reference: upstream komari-agent-go/monitoring/unit/gpu_*.go
 //
-// The full backend enum (`GpuBackend` variants for every platform tool), the
-// `NoBackend` error, and the `GpuDetector` trait form a cross-platform parity
-// surface; on any single target most are unused. Allow dead_code for the surface.
+// The full backend enum (`GpuBackend` variants for every platform tool) and
+// `NoBackend` error form a cross-platform parity surface; on any single target
+// most are unused. Allow dead_code for the surface.
 #![allow(dead_code)]
 
-use crate::arena::{ArenaErr, MAX_GPUS, SmallVec};
+use crate::arena::{ArenaErr, MAX_GPUS};
 use std::fmt;
 
 #[cfg(target_os = "freebsd")]
@@ -68,8 +68,9 @@ pub struct GpuInfo {
     pub memory_used: u64,
     /// GPU core utilisation as a percentage (0.0–100.0).
     pub utilization: f64,
-    /// GPU temperature in degrees Celsius.
-    pub temperature: u64,
+    /// GPU temperature in degrees Celsius (preserves decimal precision for
+    /// NVIDIA/upstream 1.6.20 parity; non-finite or negative values clamp to 0.0).
+    pub temperature: f64,
     /// PCI vendor ID (e.g. 0x10DE for NVIDIA).
     pub vendor_id: u32,
     /// PCI device ID.
@@ -108,14 +109,18 @@ impl fmt::Display for GpuDetectErr {
     }
 }
 
-// ── GpuDetector trait ──────────────────────────────────────────────────────
-
-/// Platform-specific GPU detection.  Each platform module provides a
-/// top-level `detect()` free function that walks the backend priority chain.
-pub trait GpuDetector {
-    /// Probe all available GPU backends in priority order and return the
-    /// backend used plus the list of detected devices.
-    fn detect() -> Result<(GpuBackend, SmallVec<GpuInfo, MAX_GPUS>), GpuDetectErr>;
+/// Parse a GPU temperature string (optionally suffixed with `C`), preserving
+/// decimal precision and falling back to `0.0` for missing, negative, or
+/// non-finite values. Mirrors upstream Go PR #139 (`parseTemperatureValue`).
+pub(crate) fn parse_temperature(raw: &str) -> f64 {
+    let cleaned = raw.trim().trim_end_matches('C').trim();
+    if cleaned.is_empty() {
+        return 0.0;
+    }
+    match cleaned.parse::<f64>() {
+        Ok(val) if val.is_finite() && val >= 0.0 => val,
+        _ => 0.0,
+    }
 }
 
 // ── Platform dispatch ─────────────────────────────────────────────────────
@@ -144,4 +149,22 @@ pub use freebsd::detect as detect_gpus;
 )))]
 pub fn detect_gpus() -> Result<(GpuBackend, SmallVec<GpuInfo, MAX_GPUS>), GpuDetectErr> {
     Err(GpuDetectErr::NoBackend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_temperature;
+
+    #[test]
+    fn parse_temperature_preserves_decimals_and_rejects_invalid() {
+        assert_eq!(parse_temperature("42"), 42.0);
+        assert_eq!(parse_temperature("42.5"), 42.5);
+        assert_eq!(parse_temperature("42.125 C"), 42.125);
+        assert_eq!(parse_temperature("  68.75C  "), 68.75);
+        assert_eq!(parse_temperature(""), 0.0);
+        assert_eq!(parse_temperature("N/A"), 0.0);
+        assert_eq!(parse_temperature("-12.5"), 0.0);
+        assert_eq!(parse_temperature("NaN"), 0.0);
+        assert_eq!(parse_temperature("inf"), 0.0);
+    }
 }

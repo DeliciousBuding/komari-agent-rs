@@ -1,5 +1,5 @@
 # Agent architecture
-Last updated: 2026-10-22
+Last updated: 2026-11-29
 
 The agent has one synchronous collection/control loop. HTTP pull and optional interactive terminals use auxiliary threads; there is no async runtime. The report encoder uses reusable stack buffers, while TLS, RPC envelopes, compression and some collectors allocate. Binary and memory measurements must name platform, features and workload.
 
@@ -47,9 +47,9 @@ OS roots are loaded at process startup. rustls-webpki validates paths, server na
 | WebSocket frame, reassembled message and inflated control message | 1 MiB each |
 | Subprocess captured stdout + stderr | 256 KiB |
 | Exec | 30-second execution/input/output deadline |
-| Interactive terminals | At most 2 sessions; idle timeout |
+| Interactive terminals | At most 2 sessions (active + retained); 30-min user-idle timeout (not refreshed by keepalives); 5-min fixed detached retention window; 30s Ping / 75s transport read deadline |
 | Self-update | JSON 1 MiB, checksums 64 KiB, binary 8 MiB; 5 HTTPS redirects |
-| File control | 16 workers, 8 concurrent transfers, 128 MiB chunk, 10 MiB searched file, 500 search results |
+| File control | 16 workers, 8 concurrent transfers, 128 MiB chunk, 1 MiB enumeration/result cap, 10 MiB searched file, 500 search results |
 
 The subprocess runner uses nonblocking pipes and a process group on Unix, and a suspended launch followed by Job Object assignment on Windows. It creates no reader/writer threads. Ordinary descendants are terminated when the root exits or a limit is hit; truncated collector output is rejected. A Unix command that deliberately escapes its process group is outside this lifecycle boundary: this is not a sandbox.
 
@@ -61,7 +61,7 @@ Installers stage and verify downloads before replacing an existing binary, prese
 
 Optional self-update is disabled by default. It follows bounded HTTPS redirects and strips authentication after an origin change. Unix installs atomically then re-execs with original arguments; failure restores the previous path. Windows installs for the next supervisor launch and explicitly reports restart pending.
 
-Auto-discovery is a bootstrap step before the main loop. It exchanges the shared enrollment key over the normal configured TLS/dialer path, persists only the returned node identity and token beside the executable, and never logs credentials. File metadata uses JSON-RPC; file bytes use the authenticated Komari 1.6 transfer endpoint. Upload chunks are staged and synced on the destination filesystem before an atomic commit.
+Auto-discovery is a bootstrap step before the main loop. It exchanges the shared enrollment key over the normal configured TLS/dialer path, persists the returned node identity and token bound to the normalized server endpoint beside the executable (read with a strict 1 MiB cap so cross-endpoint reuse is refused), and never logs credentials. File metadata uses JSON-RPC; file bytes use the authenticated Komari 1.6 transfer endpoint. Upload chunks are staged and synced on the destination filesystem with per-session merge/commit serialization before an atomic commit.
 
 ## Compression
 

@@ -111,7 +111,7 @@ fn process_block(h: &mut [u32; 5], block: &[u8]) {
 /// connection setup.
 ///
 /// Returns an error if the OS entropy source is unavailable.
-fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
+pub(crate) fn fill_random(buf: &mut [u8]) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::fs::File;

@@ -51,6 +51,8 @@ pub enum WsErr {
     Dns(String),
     /// HTTP upgrade handshake failure (bad status, missing header, accept mismatch).
     Handshake(String),
+    /// HTTP upgrade rejected with a concrete non-101 status code (e.g. 401/403/404/410).
+    HandshakeStatus(u16),
     /// WebSocket protocol violation (bad frame, unknown opcode, oversized payload).
     Protocol(String),
     /// Internal buffer exhausted (should not occur with 4096+ byte stack buffers).
@@ -64,6 +66,13 @@ impl std::fmt::Display for WsErr {
             Self::Tls(e) => write!(f, "TLS error: {}", e),
             Self::Dns(e) => write!(f, "DNS error: {}", e),
             Self::Handshake(e) => write!(f, "handshake error: {}", e),
+            Self::HandshakeStatus(code) => {
+                write!(
+                    f,
+                    "handshake error: expected HTTP 101 Switching Protocols, got {}",
+                    code
+                )
+            }
             Self::Protocol(e) => write!(f, "protocol error: {}", e),
             Self::BufferFull => write!(f, "buffer full"),
         }
@@ -352,6 +361,7 @@ impl WsConnection {
         // var applies, otherwise direct connect honoring `--custom-dns` and
         // `--prefer-ip-version`. This keeps the WS layer agnostic of the
         // surrounding network environment.
+        let deadline = std::time::Instant::now() + timeout;
         let sock = dial.connect(&host, port, timeout).map_err(|e| {
             // Preserve the DNS-specific error variant so callers (FSM) can
             // classify connection vs. DNS failures.
@@ -361,9 +371,13 @@ impl WsConnection {
             }
         })?;
 
-        sock.set_read_timeout(Some(Duration::from_secs(30)))
+        let io_budget = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| WsErr::Io("WebSocket handshake deadline exceeded".to_string()))?;
+        sock.set_read_timeout(Some(io_budget))
             .map_err(|e| WsErr::Io(format!("set_read_timeout: {}", e)))?;
-        sock.set_write_timeout(Some(Duration::from_secs(30)))
+        sock.set_write_timeout(Some(io_budget))
             .map_err(|e| WsErr::Io(format!("set_write_timeout: {}", e)))?;
 
         // ── 4. TLS client wrapping ──
@@ -404,17 +418,14 @@ impl WsConnection {
             .map_err(|e| WsErr::Io(format!("flush upgrade request: {}", e)))?;
 
         // ── 7. Read and verify HTTP response ──
-        let response_bytes = read_http_response_headers(&mut stream)?;
+        let response_bytes = read_http_response_headers(&mut stream, deadline)?;
         let response = std::str::from_utf8(&response_bytes)
             .map_err(|_| WsErr::Handshake("HTTP response is not valid UTF-8".to_string()))?;
 
         let (status_code, accept_header, permessage) = parse_http_response(response)?;
 
         if status_code != 101 {
-            return Err(WsErr::Handshake(format!(
-                "expected HTTP 101 Switching Protocols, got {}",
-                status_code
-            )));
+            return Err(WsErr::HandshakeStatus(status_code));
         }
 
         let accept_value = accept_header
@@ -427,6 +438,14 @@ impl WsConnection {
                 core::str::from_utf8(&expected_accept).unwrap_or("<non-UTF8>")
             )));
         }
+
+        // Restore normal steady-state I/O timeouts once the handshake succeeds.
+        let _ = stream
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream
+            .get_ref()
+            .set_write_timeout(Some(Duration::from_secs(30)));
 
         // ── 8. Return ready connection ──
         // permessage-deflate is active only if we offered it AND the server
@@ -684,13 +703,20 @@ fn hex_digit(n: u8) -> u8 {
     if n < 10 { b'0' + n } else { b'A' + n - 10 }
 }
 
-/// Read HTTP response headers until `\r\n\r\n` (end of headers marker).
+/// Read HTTP response headers until `\r\n\r\n` (end of headers marker),
+/// enforcing the caller's overall handshake deadline.
 fn read_http_response_headers(
     stream: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    deadline: std::time::Instant,
 ) -> Result<Vec<u8>, WsErr> {
     let mut buf = Vec::with_capacity(4096);
 
     loop {
+        if std::time::Instant::now() >= deadline {
+            return Err(WsErr::Io(
+                "WebSocket handshake response deadline exceeded".to_string(),
+            ));
+        }
         let mut byte = [0u8; 1];
         let n = stream
             .read(&mut byte)

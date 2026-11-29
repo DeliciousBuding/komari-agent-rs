@@ -48,6 +48,9 @@ const CONTROL_POLL_INTERVAL: Duration = Duration::from_secs(1);
 struct V2EventBus {
     pending_acks: Vec<String>,
     seen: Vec<String>,
+    /// Event IDs currently being dispatched by either the report tick loop or
+    /// the pull thread, preventing duplicate concurrent execution before ack.
+    in_flight: Vec<String>,
 }
 
 impl V2EventBus {
@@ -68,19 +71,69 @@ impl V2EventBus {
         false
     }
 
+    /// Atomically claim `id` for dispatch. Returns `false` if already seen
+    /// (in which case it re-queues an idempotent ack) or already `in_flight`.
+    fn try_claim(&mut self, id: &str) -> bool {
+        if id.is_empty() {
+            return true;
+        }
+        if self.seen.iter().any(|s| s == id) {
+            self.pending_acks.push(id.to_string());
+            return false;
+        }
+        if self.in_flight.iter().any(|s| s == id) {
+            return false;
+        }
+        self.in_flight.push(id.to_string());
+        true
+    }
+
+    /// Complete an in-flight claim: mark `seen` + queue ack if accepted, or
+    /// release the claim so a subsequent delivery can retry if saturated.
+    fn finish_claim(&mut self, id: &str, accepted: bool) {
+        if id.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.in_flight.iter().position(|s| s == id) {
+            self.in_flight.remove(pos);
+        }
+        if accepted {
+            self.mark_seen(id);
+            self.pending_acks.push(id.to_string());
+        }
+    }
+
     fn drain_acks(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_acks)
     }
 }
 
 #[cfg(feature = "terminal")]
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-/// Cap concurrent interactive terminal sessions (PTY threads).
+use std::collections::HashSet;
 #[cfg(feature = "terminal")]
-static TERMINAL_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+use std::sync::OnceLock;
+
+/// Cap concurrent interactive terminal sessions (both active and retained PTYs).
 #[cfg(feature = "terminal")]
 const MAX_TERMINAL_SESSIONS: usize = 2;
+
+/// Active/retained terminal request IDs. Enforces both deduplication per
+/// `request_id` (so server retries do not spawn duplicate shells) and the hard
+/// `MAX_TERMINAL_SESSIONS` cap across online and retained sessions.
+#[cfg(feature = "terminal")]
+fn active_terminal_ids() -> &'static Mutex<HashSet<String>> {
+    static IDS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    IDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Sanitize a server-supplied identifier before printing to stderr so control
+/// characters (including NUL, CR, LF, ANSI escapes) cannot spoof log lines.
+fn sanitize_log_id(id: &str) -> String {
+    id.chars()
+        .take(64)
+        .map(|c| if c.is_ascii_graphic() { c } else { '?' })
+        .collect()
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Connection handle
@@ -500,6 +553,14 @@ fn process_v2_response_events(
     dial: &crate::proxy::Dialer,
     tls_cfg: &Arc<rustls::ClientConfig>,
 ) {
+    process_v2_response_events_with(body, bus, |ev| dispatch_v2_event(ev, config, dial, tls_cfg));
+}
+
+fn process_v2_response_events_with(
+    body: &[u8],
+    bus: &Arc<Mutex<V2EventBus>>,
+    mut dispatch: impl FnMut(&str) -> bool,
+) {
     let text = match std::str::from_utf8(body) {
         Ok(t) => t,
         Err(_) => return,
@@ -514,33 +575,33 @@ fn process_v2_response_events(
     if events.is_empty() {
         return;
     }
-    let mut fresh = Vec::new();
+    let mut claimed = Vec::new();
     if let Ok(mut b) = bus.lock() {
         for ev in &events {
             let id = super::task::extract_json_string(ev.as_bytes(), "id").unwrap_or_default();
-            if !id.is_empty() {
-                // Re-ack on every sighting: the server re-sends until acked.
-                b.pending_acks.push(id.clone());
+            if b.try_claim(&id) {
+                claimed.push((id, ev.clone()));
             }
-            if b.mark_seen(&id) {
-                continue;
-            }
-            fresh.push(ev.clone());
         }
     }
-    for ev in fresh {
-        dispatch_v2_event(&ev, config, dial, tls_cfg);
+    for (id, ev) in claimed {
+        let accepted = dispatch(&ev);
+        if let Ok(mut b) = bus.lock() {
+            b.finish_claim(&id, accepted);
+        }
     }
 }
 
 /// Dispatch one v2 event object (`{"id","method","params",...}`).
+/// Returns `true` if the event was accepted (and may be acked/deduped), or
+/// `false` if temporarily rejected due to worker saturation.
 fn dispatch_v2_event(
     event_json: &str,
     config: &Config,
     dial: &crate::proxy::Dialer,
     tls_cfg: &Arc<rustls::ClientConfig>,
-) {
-    dispatch_server_message(event_json.as_bytes(), config, dial, tls_cfg, None);
+) -> bool {
+    dispatch_server_message(event_json.as_bytes(), config, dial, tls_cfg, None)
 }
 
 /// Long-poll loop for HTTP v2 mode: `POST agent.pull` blocks server-side up
@@ -766,10 +827,10 @@ fn dispatch_server_message(
     dial: &crate::proxy::Dialer,
     tls_cfg: &Arc<rustls::ClientConfig>,
     ws: Option<&mut WsConnection>,
-) {
+) -> bool {
     if std::str::from_utf8(data).is_err() {
         eprintln!("[komari] WARN: non-UTF8 server message, ignoring");
-        return;
+        return true;
     }
 
     // Only v2 methods are dispatched; legacy flat messages are ignored.
@@ -779,6 +840,7 @@ fn dispatch_server_message(
             let task_id = super::task::extract_json_string(data, "task_id").unwrap_or_default();
             let command = super::task::extract_json_string(data, "command").unwrap_or_default();
             handle_exec_task(config, dial, tls_cfg, &task_id, &command);
+            true
         }
         "agent.ping" => {
             if let Some((tid, pt, tgt)) = extract_ping_fields(data) {
@@ -788,29 +850,35 @@ fn dispatch_server_message(
                     run_ping_and_upload_v2(config, dial, tls_cfg, tid, &pt, &tgt);
                 }
             }
+            true
         }
         "agent.terminal.request" => {
             let request_id =
                 super::task::extract_json_string(data, "request_id").unwrap_or_default();
             handle_terminal_request(config, dial, tls_cfg, &request_id);
+            true
         }
         "agent.startupConfig" => {
             let request_id =
                 super::task::extract_json_string(data, "request_id").unwrap_or_default();
             handle_startup_config_request(config, dial, tls_cfg, &request_id);
+            true
         }
-        "agent.file" => {
-            crate::file_control::spawn(config, dial, tls_cfg, data);
-        }
+        "agent.file" => crate::file_control::spawn(config, dial, tls_cfg, data),
         "agent.switchVersion" => {
             let version = super::task::extract_json_string(data, "version").unwrap_or_default();
             handle_switch_version(config, &version);
+            true
         }
         "agent.message" | "agent.event" => {
             eprintln!("[komari] server message/event received (payload omitted)");
+            true
         }
-        "" => {}
-        _ => eprintln!("[komari] unhandled v2 method (name omitted)"),
+        "" => true,
+        _ => {
+            eprintln!("[komari] unhandled v2 method (name omitted)");
+            true
+        }
     }
 }
 
@@ -858,13 +926,13 @@ fn handle_terminal_request(
     #[cfg(not(feature = "terminal"))]
     {
         let _ = (config, dial, tls_cfg);
-        eprintln!(
-            "[komari] terminal request {request_id}: binary built without 'terminal' feature"
-        );
+        let safe_id = sanitize_log_id(request_id);
+        eprintln!("[komari] terminal request {safe_id}: binary built without 'terminal' feature");
     }
 
     #[cfg(feature = "terminal")]
     {
+        let safe_id = sanitize_log_id(request_id);
         let request_id = request_id.to_string();
         let endpoint = config.endpoint.clone();
         let token = config.token.clone();
@@ -873,26 +941,39 @@ fn handle_terminal_request(
         let dial = dial.clone();
         let tls_cfg = Arc::clone(tls_cfg);
 
-        // Concurrency gate: refuse rather than unbounded PTY fork.
-        let prev = TERMINAL_SESSIONS.fetch_add(1, Ordering::SeqCst);
-        if prev >= MAX_TERMINAL_SESSIONS {
-            TERMINAL_SESSIONS.fetch_sub(1, Ordering::SeqCst);
-            eprintln!(
-                "[komari] terminal request {request_id}: refused (max {MAX_TERMINAL_SESSIONS} concurrent sessions)"
-            );
-            return;
+        // Deduplicate by `request_id` and enforce the hard concurrency cap
+        // across both attached and detached-retained PTYs.
+        {
+            let Ok(mut ids) = active_terminal_ids().lock() else {
+                return;
+            };
+            if ids.contains(&request_id) {
+                eprintln!(
+                    "[komari] terminal request {safe_id}: already active/retained, ignoring duplicate"
+                );
+                return;
+            }
+            if ids.len() >= MAX_TERMINAL_SESSIONS {
+                eprintln!(
+                    "[komari] terminal request {safe_id}: refused (max {MAX_TERMINAL_SESSIONS} concurrent sessions)"
+                );
+                return;
+            }
+            ids.insert(request_id.clone());
         }
 
-        // Detach so the monitor tick keeps running while the PTY session lives.
-        // The server holds the browser WS open for ~30s waiting for this dial.
+        // Fixed static thread name: server-supplied `request_id` may contain
+        // NUL bytes which cause `std::thread::Builder::spawn` to panic (abort
+        // in release builds). Pass `request_id` purely as session data.
+        let spawn_id = request_id.clone();
         let spawn_result = std::thread::Builder::new()
-            .name(format!("terminal-{request_id}"))
+            .name("komari-terminal".into())
             .spawn(move || {
-                let _guard = TerminalSessionGuard;
+                let _guard = TerminalSessionGuard(spawn_id.clone());
                 establish_terminal_session(
                     &endpoint,
                     &token,
-                    &request_id,
+                    &spawn_id,
                     disable_web_ssh,
                     disable_compression,
                     &dial,
@@ -901,23 +982,35 @@ fn handle_terminal_request(
                 );
             });
         if let Err(e) = spawn_result {
-            TERMINAL_SESSIONS.fetch_sub(1, Ordering::SeqCst);
+            if let Ok(mut ids) = active_terminal_ids().lock() {
+                ids.remove(&request_id);
+            }
             eprintln!("[komari] failed to spawn terminal thread: {e}");
         }
     }
 }
 
-/// Decrements [`TERMINAL_SESSIONS`] when a terminal worker exits.
+/// Removes `request_id` from [`active_terminal_ids`] when a terminal worker exits.
 #[cfg(feature = "terminal")]
-struct TerminalSessionGuard;
+struct TerminalSessionGuard(String);
 #[cfg(feature = "terminal")]
 impl Drop for TerminalSessionGuard {
     fn drop(&mut self) {
-        TERMINAL_SESSIONS.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(mut ids) = active_terminal_ids().lock() {
+            ids.remove(&self.0);
+        }
     }
 }
 
-/// Dial the terminal bridge and run (or refuse) the PTY session.
+/// Permanent HTTP rejection statuses on terminal WS upgrade: stop retrying and
+/// tear down any retained local PTY immediately (matches Go `isTerminalPermanentReject`).
+#[cfg(feature = "terminal")]
+fn is_terminal_permanent_reject(err: &WsErr) -> bool {
+    matches!(err, WsErr::HandshakeStatus(401 | 403 | 404 | 410))
+}
+
+/// Dial the terminal bridge and run (or refuse) the PTY session, retaining the
+/// same PTY across transient WS drops within the fixed 5-minute retention window.
 ///
 /// Path shape matches Go:
 ///   `ws(s)://<endpoint>/api/clients/terminal?token=<token>&id=<id>`
@@ -934,44 +1027,117 @@ fn establish_terminal_session(
     tls_cfg: &Arc<rustls::ClientConfig>,
     extra_headers: &[(String, String)],
 ) {
-    // Encode session id for the query string (defence against odd chars).
+    let safe_id = sanitize_log_id(request_id);
     let path = format!(
         "/api/clients/terminal?id={}",
         crate::ws::url_encode(request_id)
     );
-    eprintln!("[komari] terminal session {request_id}: dialing {path}");
+    eprintln!("[komari] terminal session {safe_id}: dialing {path}");
 
-    let mut ws = match WsConnection::connect(
-        endpoint,
-        &path,
-        token,
-        Arc::clone(tls_cfg),
-        Duration::from_secs(30),
-        extra_headers,
-        dial,
-        !disable_compression,
-    ) {
-        Ok(ws) => ws,
-        Err(e) => {
-            eprintln!("[komari] terminal session {request_id}: dial failed: {e}");
+    let mut session: Option<crate::terminal::TerminalSession> = None;
+    let mut deadline = Instant::now() + crate::terminal::DISCONNECTED_RETENTION;
+
+    loop {
+        let effective_deadline = match session {
+            Some(ref live) => deadline.min(live.expiry_deadline()),
+            None => deadline,
+        };
+        let remaining = match effective_deadline.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() => rem,
+            _ => {
+                eprintln!("[komari] terminal session {safe_id}: retention deadline reached");
+                return;
+            }
+        };
+        if let Some(ref mut live) = session
+            && !live.poll_detached_alive()
+        {
+            eprintln!("[komari] terminal session {safe_id}: PTY exited while detached");
             return;
         }
-    };
 
-    if disable_web_ssh {
-        // Parity with Go terminal.StartTerminal when DisableWebSsh is set:
-        // surface a clear message to the browser, then close.
-        let msg = b"\n\nWeb SSH is disabled. Enable it by running without --disable-web-ssh \
-(and build with --features terminal). Remote exec uses the independent --disable-exec setting.\n";
-        let _ = ws.send_text(msg);
-        let _ = ws.close();
-        eprintln!("[komari] terminal session {request_id}: refused (disable_web_ssh)");
-        return;
-    }
+        let dial_timeout = Duration::from_secs(30).min(remaining);
+        let mut ws = match WsConnection::connect(
+            endpoint,
+            &path,
+            token,
+            Arc::clone(tls_cfg),
+            dial_timeout,
+            extra_headers,
+            dial,
+            !disable_compression,
+        ) {
+            Ok(ws) => ws,
+            Err(e) => {
+                if is_terminal_permanent_reject(&e) {
+                    eprintln!(
+                        "[komari] terminal session {safe_id}: permanently rejected ({e}), closing"
+                    );
+                    return;
+                }
+                if disable_web_ssh {
+                    eprintln!("[komari] terminal session {safe_id}: dial failed: {e}");
+                    return;
+                }
+                eprintln!("[komari] terminal session {safe_id}: dial failed ({e}), retrying");
+                let retry_until = Instant::now() + Duration::from_secs(15);
+                let wake = retry_until.min(deadline);
+                while Instant::now() < wake {
+                    if let Some(ref mut live) = session
+                        && !live.poll_detached_alive()
+                    {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                continue;
+            }
+        };
 
-    match crate::terminal::start_terminal(&mut ws) {
-        Ok(()) => eprintln!("[komari] terminal session {request_id}: closed cleanly"),
-        Err(e) => eprintln!("[komari] terminal session {request_id}: error: {e}"),
+        if disable_web_ssh {
+            // Notify the peer with canonical `terminate` control frame so the
+            // server does not keep the session open waiting for reconnect.
+            crate::terminal::notify_terminate(&mut ws);
+            eprintln!("[komari] terminal session {safe_id}: refused (disable_web_ssh)");
+            return;
+        }
+
+        if session.is_none() {
+            match crate::terminal::TerminalSession::spawn() {
+                Ok(spawned) => session = Some(spawned),
+                Err(e) => {
+                    crate::terminal::notify_terminate(&mut ws);
+                    eprintln!("[komari] terminal session {safe_id}: PTY spawn failed: {e}");
+                    return;
+                }
+            }
+        }
+
+        let live = session.as_mut().unwrap();
+        match live.attach(&mut ws) {
+            Ok(crate::terminal::AttachOutcome::Terminated) => {
+                eprintln!("[komari] terminal session {safe_id}: terminated cleanly");
+                return;
+            }
+            Ok(crate::terminal::AttachOutcome::Detached { retention_deadline }) => {
+                // Honor the fixed retention deadline (never extend an already-started
+                // abort countdown; fresh drops get the session's fixed 5m window).
+                deadline = retention_deadline;
+                eprintln!("[komari] terminal session {safe_id}: detached, retrying reattach");
+                let retry_until = Instant::now() + Duration::from_secs(2);
+                let wake = retry_until.min(deadline);
+                while Instant::now() < wake {
+                    if !live.poll_detached_alive() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            }
+            Err(e) => {
+                eprintln!("[komari] terminal session {safe_id}: error: {e}");
+                return;
+            }
+        }
     }
 }
 
@@ -1265,6 +1431,129 @@ mod tests {
             Ok(Connection::Http)
         ));
     }
+
+    #[test]
+    fn event_bus_dedups_within_batch_and_across_concurrent_threads() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Same ID appearing twice in one batch dispatches exactly once.
+        let bus = Arc::new(Mutex::new(V2EventBus::default()));
+        let body = br#"{"jsonrpc":"2.0","result":{"events":[{"id":"dup-1","method":"agent.exec","params":{}},{"id":"dup-1","method":"agent.exec","params":{}}]}}"#;
+        let count = Arc::new(AtomicUsize::new(0));
+        process_v2_response_events_with(body, &bus, |_| {
+            count.fetch_add(1, AtomicOrdering::SeqCst);
+            true
+        });
+        assert_eq!(count.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(bus.lock().unwrap().drain_acks(), vec!["dup-1".to_string()]);
+
+        // 2. Concurrent report + pull threads receiving the same un-acked ID
+        //    must still execute the side effect exactly once.
+        let bus2 = Arc::new(Mutex::new(V2EventBus::default()));
+        let body2 =
+            br#"{"jsonrpc":"2.0","result":{"events":[{"id":"race-1","method":"agent.exec","params":{}}]}}"#;
+        let dispatches = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(2));
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let b = Arc::clone(&bus2);
+            let d = Arc::clone(&dispatches);
+            let s = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                s.wait();
+                process_v2_response_events_with(body2, &b, |_| {
+                    d.fetch_add(1, AtomicOrdering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(25));
+                    true
+                });
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(dispatches.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(
+            bus2.lock().unwrap().drain_acks(),
+            vec!["race-1".to_string()]
+        );
+
+        // 3. Saturated rejection releases in_flight so a retry succeeds.
+        let bus3 = Arc::new(Mutex::new(V2EventBus::default()));
+        let body3 =
+            br#"{"jsonrpc":"2.0","result":{"events":[{"id":"retry-1","method":"agent.file","params":{}}]}}"#;
+        process_v2_response_events_with(body3, &bus3, |_| false);
+        assert!(bus3.lock().unwrap().drain_acks().is_empty());
+        let mut accepted_count = 0;
+        process_v2_response_events_with(body3, &bus3, |_| {
+            accepted_count += 1;
+            true
+        });
+        assert_eq!(accepted_count, 1);
+        assert_eq!(
+            bus3.lock().unwrap().drain_acks(),
+            vec!["retry-1".to_string()]
+        );
+    }
+
+    #[cfg(feature = "terminal")]
+    #[test]
+    fn terminal_request_with_nul_id_spawns_real_worker_without_panic_and_releases_slot() {
+        assert_eq!(sanitize_log_id("abc\0def\n\x1b[31m"), "abc?def??[31m");
+
+        // Bind a local listener that immediately closes the socket (no TLS),
+        // exercising the real `http_only: false` -> `Builder::spawn` path.
+        // With `disable_web_ssh: true` the worker exits cleanly on dial failure
+        // and MUST release the slot in `active_terminal_ids`.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let _ = listener.accept();
+        });
+
+        let nul_id = format!("req\0nul-{}", std::process::id());
+        let config = Config {
+            endpoint: format!("https://127.0.0.1:{}", addr.port()),
+            token: "tok".into(),
+            http_only: false,
+            disable_web_ssh: true,
+            ..Config::default()
+        };
+        let tls = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth(),
+        );
+        let dial = crate::proxy::Dialer::from_config(&config);
+        handle_terminal_request(&config, &dial, &tls, &nul_id);
+
+        // Wait for the spawned worker to exit and release its slot.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !active_terminal_ids().lock().unwrap().contains(&nul_id) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !active_terminal_ids().lock().unwrap().contains(&nul_id),
+            "terminal worker did not release session slot"
+        );
+        let _ = server.join();
+    }
+
+    #[cfg(feature = "terminal")]
+    #[test]
+    fn terminal_permanent_reject_uses_structured_status_codes() {
+        for code in [401, 403, 404, 410] {
+            assert!(is_terminal_permanent_reject(&WsErr::HandshakeStatus(code)));
+        }
+        for code in [500, 502, 503, 504] {
+            assert!(!is_terminal_permanent_reject(&WsErr::HandshakeStatus(code)));
+        }
+        assert!(!is_terminal_permanent_reject(&WsErr::Io("reset".into())));
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1273,6 +1562,9 @@ mod tests {
 
 fn classify_ws_failure(e: &WsErr) -> FailureKind {
     match e {
+        WsErr::HandshakeStatus(401 | 403) => FailureKind::HttpStatus(401),
+        WsErr::HandshakeStatus(404 | 405) => FailureKind::HttpStatus(404),
+        WsErr::HandshakeStatus(code) => FailureKind::HttpStatus(*code),
         WsErr::Handshake(s) if s.contains("401") || s.contains("403") => {
             FailureKind::HttpStatus(401)
         }

@@ -11,6 +11,9 @@ use crate::config::Config;
 pub struct NetInfo {
     name_buf: [u8; 16],
     name_len: u8,
+    /// Stable Windows interface LUID used to key per-interface baselines even
+    /// when long display names truncate identically in `name_buf`.
+    pub luid: u64,
     pub up: u64,
     pub down: u64,
     pub total_up: u64,
@@ -222,8 +225,8 @@ fn collect_rows(
                     (0, 0)
                 } else {
                     (
-                        (rx.wrapping_sub(prx) as f64 / secs) as u64,
-                        (tx.wrapping_sub(ptx) as f64 / secs) as u64,
+                        (rx.saturating_sub(prx) as f64 / secs) as u64,
+                        (tx.saturating_sub(ptx) as f64 / secs) as u64,
                     )
                 }
             }
@@ -235,6 +238,7 @@ fn collect_rows(
         let _ = out.push(NetInfo {
             name_buf,
             name_len,
+            luid: row.interface_luid,
             up,
             down,
             total_up: tx,
@@ -330,6 +334,15 @@ mod tests {
         );
         assert_eq!((nets[0].down, nets[0].up), (300, 400));
         assert_eq!((nets[1].down, nets[1].up), (50, 75));
+        // Counter reset must saturate to 0 instead of wrapping into ~u64::MAX.
+        let reset = [row(1, "Ethernet adapter A", 0, 10, 20)];
+        let nets = collect_rows(
+            &reset,
+            &config,
+            &mut prev,
+            now + std::time::Duration::from_secs(2),
+        );
+        assert_eq!((nets[0].down, nets[0].up), (0, 0));
     }
 
     #[test]

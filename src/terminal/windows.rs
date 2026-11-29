@@ -442,11 +442,11 @@ impl Terminal for WindowsTerminal {
         if self.hpc.is_null() {
             return Err(TerminalErr::Resize("ConPTY already closed"));
         }
-        // Clamp to a non-zero size; a 0 dimension is invalid for ResizePseudoConsole
-        // and the Windows console treats negatives as 0 (COORD is signed SHORT).
+        // Clamp to a non-zero signed SHORT range: COORD uses i16, so values
+        // above i16::MAX would wrap negative and be rejected by ConPTY.
         let size = COORD {
-            X: cols.max(1) as SHORT,
-            Y: rows.max(1) as SHORT,
+            X: cols.clamp(1, i16::MAX as u16) as SHORT,
+            Y: rows.clamp(1, i16::MAX as u16) as SHORT,
         };
         // ResizePseudoConsole is available on Windows 10 1903+ (kernel32).
         // Returns S_OK (0) on success; an HRESULT error otherwise.

@@ -15,10 +15,16 @@ use super::{Terminal, TerminalErr};
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
-/// `TIOCSWINSZ` ioctl request code (portable across Linux arches and FreeBSD).
+/// `TIOCSWINSZ` ioctl request code (Linux vs macOS/FreeBSD).
+#[cfg(target_os = "linux")]
 const TIOCSWINSZ: c_ulong = 0x5414;
+#[cfg(not(target_os = "linux"))]
+const TIOCSWINSZ: c_ulong = 0x8008_7467; // macOS / FreeBSD
+
 /// `WNOHANG` for waitpid — return immediately if child has not exited.
 const WNOHANG: c_int = 1;
+const SIGHUP: c_int = 1;
+const SIGKILL: c_int = 9;
 
 const O_RDWR: c_int = 0o2;
 #[cfg(target_os = "linux")]
@@ -60,12 +66,13 @@ unsafe extern "C" {
     fn ptsname(fd: c_int) -> *mut c_char;
     fn fork() -> c_int;
     fn setsid() -> c_int;
-    fn ioctl(fd: c_int, request: c_ulong, arg: *mut Winsize) -> c_int;
+    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn execvp(file: *const c_char, argv: *const *const c_char) -> c_int;
     fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
     fn _exit(status: c_int) -> !;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn kill(pid: c_int, sig: c_int) -> c_int;
 
     #[link_name = "read"]
     fn sys_read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
@@ -261,16 +268,52 @@ impl Terminal for UnixTerminal {
     }
 
     fn close(&mut self) -> Result<(), TerminalErr> {
-        if self.child_pid == 0 {
-            return Ok(()); // already reaped
-        }
-        unsafe {
-            sys_close(self.pty_fd);
+        if self.pty_fd >= 0 {
+            unsafe {
+                sys_close(self.pty_fd);
+            }
             self.pty_fd = -1;
-            let mut status: c_int = 0;
-            waitpid(self.child_pid, &mut status, WNOHANG);
         }
-        self.child_pid = 0;
+        if self.child_pid <= 0 {
+            return Ok(());
+        }
+        let pid = self.child_pid;
+        let mut status: c_int = 0;
+
+        // First check if closing the PTY master already caused the shell to exit.
+        let mut reaped = unsafe { waitpid(pid, &mut status, WNOHANG) };
+        if reaped == 0 {
+            // Send SIGHUP to the child's process group (setsid() made pid the leader).
+            unsafe {
+                kill(-pid, SIGHUP);
+                kill(pid, SIGHUP);
+            }
+            for _ in 0..20 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                reaped = unsafe { waitpid(pid, &mut status, WNOHANG) };
+                if reaped != 0 {
+                    break;
+                }
+            }
+        }
+        if reaped == 0 {
+            // Escalate to SIGKILL so a wedged shell cannot remain as a zombie.
+            unsafe {
+                kill(-pid, SIGKILL);
+                kill(pid, SIGKILL);
+            }
+            for _ in 0..50 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                reaped = unsafe { waitpid(pid, &mut status, WNOHANG) };
+                if reaped != 0 {
+                    break;
+                }
+            }
+        }
+        // Only clear child_pid once reaped (or ECHILD / error indicates gone).
+        if reaped != 0 {
+            self.child_pid = 0;
+        }
         Ok(())
     }
 }

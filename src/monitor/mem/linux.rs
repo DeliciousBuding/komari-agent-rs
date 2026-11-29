@@ -40,6 +40,10 @@ struct ProcMem {
 
 fn read_proc_meminfo() -> Option<ProcMem> {
     let file = File::open("/proc/meminfo").ok()?;
+    parse_proc_meminfo(BufReader::new(file))
+}
+
+fn parse_proc_meminfo<R: BufRead>(reader: R) -> Option<ProcMem> {
     let mut m = ProcMem {
         total: 0,
         free: 0,
@@ -54,13 +58,13 @@ fn read_proc_meminfo() -> Option<ProcMem> {
         swap_total: 0,
         swap_free: 0,
     };
-    for line in BufReader::new(file).lines() {
+    for line in reader.lines() {
         let line = line.ok()?;
         let mut parts = line.split_whitespace();
         let key = parts.next()?.trim_end_matches(':');
         let val_str = parts.next()?;
         let parsed: u64 = val_str.parse().ok()?;
-        let val: u64 = parsed * 1024; // kB → bytes
+        let val: u64 = parsed.checked_mul(1024)?; // kB → bytes
         match key {
             "MemTotal" => m.total = val,
             "MemFree" => m.free = val,
@@ -89,7 +93,11 @@ fn swap_used(m: &ProcMem) -> u64 {
 
 /// Mode 0: htop-like.
 fn mode_0(m: &ProcMem) -> MemInfo {
-    let d = m.free + m.buffers + m.cached + m.s_reclaimable;
+    let d = m
+        .free
+        .saturating_add(m.buffers)
+        .saturating_add(m.cached)
+        .saturating_add(m.s_reclaimable);
     MemInfo {
         total: m.total,
         used: m.total.saturating_sub(d).saturating_add(m.shmem),
@@ -171,4 +179,20 @@ pub fn collect(config: &Config) -> MemInfo {
         return mi;
     }
     MemInfo::default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_proc_meminfo_rejects_kb_multiplication_overflow() {
+        let huge = format!("MemTotal: {} kB\nMemFree: 100 kB\n", u64::MAX / 512);
+        assert!(parse_proc_meminfo(std::io::Cursor::new(huge.as_bytes())).is_none());
+
+        let ok = b"MemTotal: 1024 kB\nMemFree: 256 kB\nMemAvailable: 512 kB\n";
+        let m = parse_proc_meminfo(std::io::Cursor::new(&ok[..])).unwrap();
+        assert_eq!(m.total, 1024 * 1024);
+        assert_eq!(m.available, 512 * 1024);
+    }
 }

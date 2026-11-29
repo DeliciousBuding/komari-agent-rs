@@ -3,12 +3,18 @@ on:
   push:
     paths:
       - 'Cargo.lock'
+      - '.github/workflows/audit.yml'
   pull_request:
     paths:
       - 'Cargo.lock'
+      - '.github/workflows/audit.yml'
   schedule:
     # Weekly: keep the dependency graph scanned even without code changes.
     - cron: '0 0 * * 1'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   audit:

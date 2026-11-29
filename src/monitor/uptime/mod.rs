@@ -12,7 +12,8 @@ pub mod windows;
 #[cfg(target_os = "freebsd")]
 pub use freebsd::collect_uptime;
 #[cfg(target_os = "linux")]
-pub use linux::collect_uptime;
+#[allow(unused_imports)]
+pub use linux::{collect_uptime, collect_uptime_with_proc};
 #[cfg(target_os = "macos")]
 pub use macos::collect_uptime;
 #[cfg(windows)]

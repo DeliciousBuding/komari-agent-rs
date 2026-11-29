@@ -75,7 +75,8 @@ struct SockAddrDl {
     sdl_data: [u8; 12], // offset 8
 }
 
-// struct if_data — 64-bit Darwin layout (from net/if_var.h)
+// struct if_data — Darwin layout returned by getifaddrs() for AF_LINK
+// (see Darwin <net/if_var.h> and libc::if_data; counters are u32, NOT u64).
 #[repr(C)]
 struct IfData {
     ifi_type: u8,        // offset 0
@@ -88,20 +89,23 @@ struct IfData {
     ifi_unused1: u8,     // offset 7
     ifi_mtu: u32,        // offset 8
     ifi_metric: u32,     // offset 12
-    ifi_baudrate: u64,   // offset 16
-    ifi_ipackets: u64,   // offset 24
-    ifi_ierrors: u64,    // offset 32
-    ifi_opackets: u64,   // offset 40
-    ifi_oerrors: u64,    // offset 48
-    ifi_collisions: u64, // offset 56
-    ifi_ibytes: u64,     // offset 64
-    ifi_obytes: u64,     // offset 72
-    ifi_imcasts: u64,    // offset 80
-    ifi_omcasts: u64,    // offset 88
-    ifi_iqdrops: u64,    // offset 96
-    ifi_noproto: u64,    // offset 104
+    ifi_baudrate: u32,   // offset 16
+    ifi_ipackets: u32,   // offset 20
+    ifi_ierrors: u32,    // offset 24
+    ifi_opackets: u32,   // offset 28
+    ifi_oerrors: u32,    // offset 32
+    ifi_collisions: u32, // offset 36
+    ifi_ibytes: u32,     // offset 40
+    ifi_obytes: u32,     // offset 44
+    ifi_imcasts: u32,    // offset 48
+    ifi_omcasts: u32,    // offset 52
+    ifi_iqdrops: u32,    // offset 56
+    ifi_noproto: u32,    // offset 60
                          // remaining fields (recvtiming, xmittiming, lastchange) not needed
 }
+
+const _: () = assert!(std::mem::offset_of!(IfData, ifi_ibytes) == 40);
+const _: () = assert!(std::mem::offset_of!(IfData, ifi_obytes) == 44);
 
 use crate::monitor::ip::macos::IfAddrs;
 use crate::monitor::ip::macos::{freeifaddrs, getifaddrs};
@@ -156,12 +160,14 @@ pub fn collect(config: &Config, prev: &mut PrevNetSnapshot) -> SmallVec<NetInfo,
             continue;
         }
 
-        // Only AF_LINK entries carry if_data with byte counters
+        // Only AF_LINK entries carry if_data with byte counters.
+        // Darwin sockaddr layout is `[u8 sa_len, u8 sa_family, ...]`; reading
+        // `sa_family` as u16 from offset 0 mixes `sa_len` into the value.
         if ifa.ifa_addr.is_null() {
             cur = ifa.ifa_next;
             continue;
         }
-        let family = unsafe { (*(ifa.ifa_addr)).sa_family as u16 };
+        let family = unsafe { *(ifa.ifa_addr as *const u8).add(1) } as u16;
         if family != AF_LINK {
             cur = ifa.ifa_next;
             continue;
@@ -173,10 +179,10 @@ pub fn collect(config: &Config, prev: &mut PrevNetSnapshot) -> SmallVec<NetInfo,
             continue;
         }
         let ifd = unsafe { &*(ifa.ifa_data as *const IfData) };
-        let rx = ifd.ifi_ibytes;
-        let tx = ifd.ifi_obytes;
+        let rx = ifd.ifi_ibytes as u64;
+        let tx = ifd.ifi_obytes as u64;
 
-        // Compute per-second speeds from previous snapshot
+        // Compute per-second speeds from previous snapshot (saturating on counter reset).
         let (up, down) = match prev.get(name) {
             Some((prx, ptx, pts)) => {
                 let secs = now.duration_since(pts).as_secs_f64();
@@ -184,8 +190,8 @@ pub fn collect(config: &Config, prev: &mut PrevNetSnapshot) -> SmallVec<NetInfo,
                     (0, 0)
                 } else {
                     (
-                        (tx.wrapping_sub(ptx) as f64 / secs) as u64,
-                        (rx.wrapping_sub(prx) as f64 / secs) as u64,
+                        (tx.saturating_sub(ptx) as f64 / secs) as u64,
+                        (rx.saturating_sub(prx) as f64 / secs) as u64,
                     )
                 }
             }
