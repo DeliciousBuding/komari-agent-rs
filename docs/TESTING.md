@@ -10,7 +10,7 @@ cargo test --locked --all-features
 cargo clippy --locked --all-features -- -D warnings
 ```
 
-CI checks individual feature builds, Linux and Windows tests, coverage, platform builds, binary size and RustSec advisories. Windows additionally runs `tests/installers.ps1` offline; it mocks download/task operations rather than changing a real installation.
+PR CI checks individual features, runs tests on Linux, Windows and both macOS architectures, and measures Linux test coverage. It builds all eight release variants and checks each binary against the strict 2 MiB limit. Linux arm64 musl and FreeBSD x86_64 are cross-built. Windows also runs `tests/installers.ps1` offline under PowerShell 7 and 5.1 with mocked download and task operations. RustSec scans run weekly and on changes to `Cargo.lock` or the audit workflow.
 
 ## Regression coverage
 
