@@ -192,6 +192,53 @@ fn reported_network_replay() {
 }
 
 #[test]
+fn month_clock_rewind_does_not_erase_ledger() {
+    let dir = LedgerDir::new();
+    let path = dir.file();
+    let path = path.to_str().unwrap();
+    let mut ledger = netstatic::NetStatic::new(path);
+    ledger.month = "2026-01".into();
+    ledger.update(100, 200);
+    let mut monitor = Monitor::new();
+    monitor.netstatic = Some(ledger);
+    let cfg = Config {
+        month_rotate: 1,
+        ..Config::default()
+    };
+    let start = Instant::now();
+    let wall = UNIX_EPOCH + Duration::from_secs(JAN_END + 6);
+    let ticks = [
+        (0, 1_000, 2_000, "2026-01", [0, 0, 100, 200]),
+        (1, 1_030, 2_040, "2026-02", [30, 40, 0, 0]),
+        (2, 1_050, 2_065, "2026-02", [20, 25, 20, 25]),
+        (0, 1_057, 2_076, "2026-02", [7, 11, 27, 36]),
+        (3, 1_062, 2_091, "2026-02", [5, 15, 32, 51]),
+    ];
+    let mut differences = Vec::new();
+    for (i, (seconds, tx, rx, month, expected)) in ticks.into_iter().enumerate() {
+        let snapshot = ReplaySnapshot::new(&[(1, tx, rx)]);
+        let now = start + Duration::from_secs(i as u64);
+        let report = wire(&replay(
+            &snapshot,
+            &mut monitor,
+            &cfg,
+            now,
+            wall + Duration::from_secs(seconds),
+        ));
+        persist_network(&mut monitor);
+        let saved = netstatic::NetStatic::load(path).unwrap();
+        assert_eq!([saved.tx_bytes, saved.rx_bytes], report[2..], "tick {i}");
+        if saved.month != month || report != expected {
+            differences.push((i, saved.month, report, month, expected));
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "month and wire report: {differences:?}"
+    );
+}
+
+#[test]
 #[ignore = "same-host synthetic network replay benchmark; no OS traffic or disk I/O"]
 fn network_replay_benchmark() {
     use std::hint::black_box;
