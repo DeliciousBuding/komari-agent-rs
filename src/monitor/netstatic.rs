@@ -162,8 +162,8 @@ impl NetStatic {
             .as_secs();
         let current_month = format_month(now);
 
-        // Only reset when the calendar month string actually differs.
-        if current_month == self.month {
+        // YYYY-MM sorts chronologically; a corrected clock must not rewind billing.
+        if current_month <= self.month {
             return;
         }
 

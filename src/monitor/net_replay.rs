@@ -192,6 +192,159 @@ fn reported_network_replay() {
 }
 
 #[test]
+fn month_clock_rewind_does_not_erase_ledger() {
+    let dir = LedgerDir::new();
+    let path = dir.file();
+    let path = path.to_str().unwrap();
+    let mut ledger = netstatic::NetStatic::new(path);
+    ledger.month = "2026-01".into();
+    ledger.update(100, 200);
+    let mut monitor = Monitor::new();
+    monitor.netstatic = Some(ledger);
+    let cfg = Config {
+        month_rotate: 1,
+        ..Config::default()
+    };
+    let start = Instant::now();
+    let wall = UNIX_EPOCH + Duration::from_secs(JAN_END + 6);
+    let ticks = [
+        (0, 1_000, 2_000, "2026-01", [0, 0, 100, 200]),
+        (1, 1_030, 2_040, "2026-02", [30, 40, 0, 0]),
+        (2, 1_050, 2_065, "2026-02", [20, 25, 20, 25]),
+        (0, 1_057, 2_076, "2026-02", [7, 11, 27, 36]),
+        (3, 1_062, 2_091, "2026-02", [5, 15, 32, 51]),
+    ];
+    let mut differences = Vec::new();
+    for (i, (seconds, tx, rx, month, expected)) in ticks.into_iter().enumerate() {
+        let snapshot = ReplaySnapshot::new(&[(1, tx, rx)]);
+        let now = start + Duration::from_secs(i as u64);
+        let report = wire(&replay(
+            &snapshot,
+            &mut monitor,
+            &cfg,
+            now,
+            wall + Duration::from_secs(seconds),
+        ));
+        persist_network(&mut monitor);
+        let saved = netstatic::NetStatic::load(path).unwrap();
+        assert_eq!([saved.tx_bytes, saved.rx_bytes], report[2..], "tick {i}");
+        if saved.month != month || report != expected {
+            differences.push((i, saved.month, report, month, expected));
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "month and wire report: {differences:?}"
+    );
+}
+
+const RESTART_RECOVERY: &str = "KOMARI_NETSTATIC_TEST_RECOVERY_SECS";
+
+#[test]
+fn month_ledger_survives_restart_before_wall_clock_recovers() {
+    let dir = LedgerDir::new();
+    let path = dir.0.join("komari-netstatic.json");
+    let mut ledger = netstatic::NetStatic::new(path.to_str().unwrap());
+    let cfg = Config {
+        month_rotate: 1,
+        ..Config::default()
+    };
+    // Put the saved month ahead of the real clock without changing host time.
+    let recovery = SystemTime::now() + Duration::from_secs(35 * 86_400);
+    ledger.maybe_reset_at(&cfg, recovery);
+    ledger.update(27, 36);
+    ledger.save().unwrap();
+
+    // Restart through the real startup entry point with a private temp dir.
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "monitor::net_replay::month_ledger_restart_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("TMPDIR", &dir.0)
+        .env("TMP", &dir.0)
+        .env("TEMP", &dir.0)
+        .env(
+            RESTART_RECOVERY,
+            recovery
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                .to_string(),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!(
+            r#"{{"month":"{}","tx_bytes":32,"rx_bytes":51}}"#,
+            ledger.month
+        )
+    );
+}
+
+#[test]
+#[ignore = "only the restart replay subprocess has an isolated ledger"]
+fn month_ledger_restart_child() {
+    let Ok(seconds) = std::env::var(RESTART_RECOVERY) else {
+        return;
+    };
+    let dir = PathBuf::from(std::env::var_os("TMPDIR").unwrap());
+    assert!(
+        dir.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("komari-net-replay-")
+    );
+    assert_eq!(
+        std::env::temp_dir().canonicalize().unwrap(),
+        dir.canonicalize().unwrap(),
+        "refuse to use a non-fixture ledger"
+    );
+    let seeded =
+        netstatic::NetStatic::load(dir.join("komari-netstatic.json").to_str().unwrap()).unwrap();
+    assert_eq!([seeded.tx_bytes, seeded.rx_bytes], [27, 36]);
+    let recovery = UNIX_EPOCH + Duration::from_secs(seconds.parse().unwrap());
+    let cfg = Config {
+        month_rotate: 1,
+        ..Config::default()
+    };
+    let mut monitor = Monitor::new_with_config(&cfg);
+    let ledger = monitor.netstatic.as_ref().unwrap();
+    let startup = [ledger.tx_bytes, ledger.rx_bytes];
+
+    let start = Instant::now();
+    let step = Duration::from_secs(1);
+    let initial = wire(&replay(
+        &ReplaySnapshot::new(&[(1, 10, 20)]),
+        &mut monitor,
+        &cfg,
+        start,
+        recovery,
+    ));
+    let later = wire(&replay(
+        &ReplaySnapshot::new(&[(1, 15, 35)]),
+        &mut monitor,
+        &cfg,
+        start + step,
+        recovery + step,
+    ));
+    persist_network(&mut monitor);
+    assert_eq!(
+        (startup, initial, later),
+        ([27, 36], [0, 0, 27, 36], [5, 15, 32, 51])
+    );
+}
+
+#[test]
 #[ignore = "same-host synthetic network replay benchmark; no OS traffic or disk I/O"]
 fn network_replay_benchmark() {
     use std::hint::black_box;
