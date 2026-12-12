@@ -2,7 +2,7 @@
 #![cfg(windows)]
 #![allow(dead_code)]
 
-use super::usage_from_ticks;
+use super::{CpuIdentity, PrevCpu};
 use crate::arena::ScratchArena;
 use std::io;
 
@@ -15,21 +15,6 @@ impl From<io::Error> for MetricErr {
     fn from(e: io::Error) -> Self {
         MetricErr::Io(e)
     }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PrevCpu {
-    pub total: u64,
-    pub idle: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct CpuInfo<'a> {
-    pub name: &'a str,
-    pub cores: u32,
-    pub physical_cores: u32,
-    pub arch: &'a str,
-    pub usage: f64,
 }
 
 // ── FFI: kernel32.dll ────────────────────────────────────────────────────────
@@ -131,12 +116,8 @@ fn read_cpu_name_from_registry() -> Result<String, MetricErr> {
 
 // ── collect_cpu ──────────────────────────────────────────────────────────────
 
-/// Collect CPU metrics: model name from registry, core counts, arch, and usage
-/// percentage via GetSystemTimes delta.
-pub fn collect_cpu<'a>(
-    arena: &'a mut ScratchArena,
-    prev: &mut PrevCpu,
-) -> Result<CpuInfo<'a>, MetricErr> {
+/// Sample the aggregate Windows counters used for the report.
+pub fn sample_usage(prev: &mut PrevCpu) -> Result<f64, MetricErr> {
     let mut idle = FileTime {
         dwLowDateTime: 0,
         dwHighDateTime: 0,
@@ -158,10 +139,10 @@ pub fn collect_cpu<'a>(
     let idle_u64 = filetime_to_u64(&idle);
     let total_u64 = filetime_to_u64(&kernel) + filetime_to_u64(&user);
 
-    let usage = usage_from_ticks(prev.total, prev.idle, total_u64, idle_u64);
-    prev.total = total_u64;
-    prev.idle = idle_u64;
+    Ok(prev.observe(total_u64, idle_u64))
+}
 
+pub fn collect_identity(arena: &mut ScratchArena) -> Result<CpuIdentity<'_>, MetricErr> {
     let cpu_name = read_cpu_name_from_registry().unwrap_or_else(|_| "Unknown".to_string());
 
     let cores = std::thread::available_parallelism()
@@ -169,19 +150,10 @@ pub fn collect_cpu<'a>(
         .unwrap_or(1);
     let physical_cores = cores;
 
-    let nb = cpu_name.as_bytes();
-    let ab = std::env::consts::ARCH.as_bytes();
-    let buf = arena.alloc_bytes(nb.len() + ab.len());
-    buf[..nb.len()].copy_from_slice(nb);
-    buf[nb.len()..].copy_from_slice(ab);
-    let name_ref = unsafe { std::str::from_utf8_unchecked(&buf[..nb.len()]) };
-    let arch_ref = unsafe { std::str::from_utf8_unchecked(&buf[nb.len()..]) };
-
-    Ok(CpuInfo {
-        name: name_ref,
+    Ok(CpuIdentity {
+        name: arena.alloc_str(&cpu_name),
         cores,
         physical_cores,
-        arch: arch_ref,
-        usage,
+        arch: std::env::consts::ARCH,
     })
 }

@@ -92,12 +92,6 @@ pub struct Monitor {
     /// `totalDown` come from these persisted month-to-date totals instead of
     /// the raw process-lifetime interface counters.
     pub netstatic: Option<netstatic::NetStatic>,
-    /// Previous per-interface raw TX/RX counters keyed by interface name so an
-    /// interface disappearing or resetting never causes an aggregate counter
-    /// wraparound spike in monthly traffic accounting.
-    prev_netstatic_totals: Vec<(String, u64, u64)>,
-    /// False until the first tick seeds [`prev_netstatic_totals`].
-    net_total_ready: bool,
     /// Suppress repeated persistence errors until a save succeeds again.
     netstatic_save_failed: bool,
 }
@@ -110,8 +104,6 @@ impl Monitor {
             prev_cpu: cpu::PrevCpu::default(),
             prev_net: net::PrevNetSnapshot::new(),
             netstatic: None,
-            prev_netstatic_totals: Vec::new(),
-            net_total_ready: false,
             netstatic_save_failed: false,
         }
     }
@@ -194,7 +186,7 @@ pub fn generate_report<'a>(
     // Build JSON in a small stack buffer, then copy into the arena.
     // 4096 bytes comfortably holds the full monitoring report (typically 2-3 KB).
     let mut scratch = [0u8; 4096];
-    let mut written = match encode_report(monitor, arena, config, &mut scratch) {
+    let mut written = match encode_report(monitor, config, &mut scratch) {
         Ok(n) => n,
         Err(_) => {
             // On encode failure, return a minimal valid JSON object.
@@ -212,10 +204,6 @@ pub fn generate_report<'a>(
 
     let report = arena.alloc_bytes(written);
     report.copy_from_slice(&scratch[..written]);
-    // Return ONLY the report slice. During encode_report, collect_cpu and
-    // collect_ip allocate CPU name / IP strings into this same arena BEFORE
-    // the report bytes; arena.as_bytes() would prepend those strings and
-    // corrupt the JSON (observed as a server "Invalid JSON" error in production).
     &report[..]
 }
 
@@ -228,31 +216,16 @@ pub fn generate_report<'a>(
 /// and returns the number of bytes written.
 fn encode_report(
     monitor: &mut Monitor,
-    arena: &mut ScratchArena,
     config: &Config,
     buf: &mut [u8],
 ) -> Result<usize, MonitorErr> {
     let mut j = JsonBuf::new(buf);
     let mut message = String::new();
 
-    // ── CPU: /proc/stat delta + /proc/cpuinfo ──
-    let cpu = match cpu::collect_cpu(arena, &mut monitor.prev_cpu) {
-        Ok(info) => info,
-        Err(_e) => {
-            message.push_str("cpu error; ");
-            // Fallback: arena-alloc placeholder strings, usage = 0.001 (Go minimum).
-            let fallback = arena.alloc_bytes(7);
-            fallback.copy_from_slice(b"Unknown");
-            let fallback_str = unsafe { std::str::from_utf8_unchecked(fallback) };
-            cpu::CpuInfo {
-                name: fallback_str,
-                cores: 0,
-                physical_cores: 0,
-                arch: fallback_str,
-                usage: 0.001,
-            }
-        }
-    };
+    let cpu_usage = cpu::sample_usage(&mut monitor.prev_cpu).unwrap_or_else(|_| {
+        message.push_str("cpu error; ");
+        0.001
+    });
 
     // ── Memory + Swap: /proc/meminfo with mode selection ──
     let mem = mem::collect(config);
@@ -263,68 +236,13 @@ fn encode_report(
 
     // ── Network: /proc/net/dev with per-interface delta ──
     let net_entries = net::collect(config, &mut monitor.prev_net);
-    let mut net_up: u64 = 0;
-    let mut net_down: u64 = 0;
-    let mut net_total_up: u64 = 0;
-    let mut net_total_down: u64 = 0;
-    for ni in net_entries.iter() {
-        net_up += ni.up;
-        net_down += ni.down;
-        net_total_up += ni.total_up;
-        net_total_down += ni.total_down;
-    }
-
-    // ── Monthly traffic persistence (Go `--month-rotate` parity) ──
-    //
-    // When month_rotate != 0 the report's `totalUp` / `totalDown` come from
-    // the netstatic month-to-date totals instead of the raw process-lifetime
-    // interface counters. Deltas are computed per-interface with saturating
-    // subtraction so an interface disappearing, appearing, or resetting its
-    // counter never produces a ~u64::MAX wraparound spike.
-    let current_iface_totals: Vec<(String, u64, u64)> = net_entries
-        .iter()
-        .map(|ni| {
-            #[cfg(windows)]
-            let key = format!("luid:{:016x}", ni.luid);
-            #[cfg(not(windows))]
-            let key = ni.name().to_string();
-            (key, ni.total_up, ni.total_down)
-        })
-        .collect();
-    if let Some(ref mut ns) = monitor.netstatic {
-        if monitor.net_total_ready {
-            let (up_delta, down_delta) =
-                compute_netstatic_deltas(&monitor.prev_netstatic_totals, &current_iface_totals);
-            ns.update(up_delta, down_delta);
-        }
-
-        // Roll over to the current billing month if the day boundary passed.
-        ns.maybe_reset(config);
-
-        // Persist on every tick — the file is a single-line JSON (~100 B),
-        // so the I/O cost is negligible relative to a 1 s monitoring cadence.
-        match ns.save() {
-            Ok(()) if monitor.netstatic_save_failed => {
-                eprintln!("[komari] monthly traffic persistence recovered");
-                monitor.netstatic_save_failed = false;
-            }
-            Ok(()) => {}
-            Err(error) if !monitor.netstatic_save_failed => {
-                eprintln!(
-                    "[komari] WARN: monthly traffic cannot be persisted; totals may reset after restart: {error}"
-                );
-                monitor.netstatic_save_failed = true;
-            }
-            Err(_) => {}
-        }
-
-        // Replace the wire-format totals with the persisted month-to-date.
-        net_total_up = ns.tx_bytes;
-        net_total_down = ns.rx_bytes;
-    }
-    // Seed the next tick's per-interface baseline from the raw counters.
-    monitor.prev_netstatic_totals = current_iface_totals;
-    monitor.net_total_ready = true;
+    let network = report_network(
+        monitor,
+        net_entries.as_slice(),
+        config,
+        std::time::SystemTime::now,
+    );
+    persist_network(monitor);
 
     // ── Load: /proc/loadavg ──
     let load = load::collect().unwrap_or_else(|_| {
@@ -368,11 +286,7 @@ fn encode_report(
 
     j.begin_obj()?;
 
-    // CPU
-    j.begin_obj_field(Field::Cpu)?;
-    let cpu_usage = sanitize_percent(cpu.usage).max(0.001);
-    j.f64_field(Field::Usage, cpu_usage)?;
-    j.end_obj()?;
+    write_cpu_usage(&mut j, cpu_usage)?;
 
     // RAM
     let (ram_total, ram_used) = sanitize_used_total(mem.total, mem.used);
@@ -402,15 +316,7 @@ fn encode_report(
     j.u64_field(Field::Used, disk_used)?;
     j.end_obj()?;
 
-    // Network — up/down are bytes/s as uint64 (matches Go wire format),
-    // NOT float. Emitting "0.0" here made the server reject "Invalid report
-    // format".
-    j.begin_obj_field(Field::Net)?;
-    j.u64_field(Field::Up, net_up)?;
-    j.u64_field(Field::Down, net_down)?;
-    j.u64_field(Field::TotalUp, net_total_up)?;
-    j.u64_field(Field::TotalDown, net_total_down)?;
-    j.end_obj()?;
+    network.write(&mut j)?;
 
     // Connections
     j.begin_obj_field(Field::Connections)?;
@@ -485,20 +391,105 @@ fn encode_report(
     Ok(j.finish().len())
 }
 
-fn compute_netstatic_deltas(
-    prev: &[(String, u64, u64)],
-    curr: &[(String, u64, u64)],
-) -> (u64, u64) {
-    let mut up_delta = 0u64;
-    let mut down_delta = 0u64;
-    for (name, tx, rx) in curr {
-        if let Some((_, ptx, prx)) = prev.iter().find(|(p, _, _)| p == name) {
-            up_delta = up_delta.saturating_add(tx.saturating_sub(*ptx));
-            down_delta = down_delta.saturating_add(rx.saturating_sub(*prx));
+fn write_cpu_usage(j: &mut JsonBuf, usage: f64) -> Result<(), JsonErr> {
+    j.begin_obj_field(Field::Cpu)?;
+    let usage = sanitize_percent(usage).max(0.001);
+    if usage < 0.1 {
+        // One-decimal encoding would truncate the wire's 0.001 floor to zero.
+        j.f64_precise_field(Field::Usage, usage)?;
+    } else {
+        j.f64_field(Field::Usage, usage)?;
+    }
+    j.end_obj()
+}
+
+#[derive(Debug)]
+struct NetReport {
+    up: u64,
+    down: u64,
+    total_up: u64,
+    total_down: u64,
+}
+
+impl NetReport {
+    fn write(&self, j: &mut JsonBuf) -> Result<(), JsonErr> {
+        // Network — up/down are bytes/s as uint64 (matches Go wire format),
+        // NOT float. Emitting "0.0" here made the server reject "Invalid report
+        // format".
+        j.begin_obj_field(Field::Net)?;
+        j.u64_field(Field::Up, self.up)?;
+        j.u64_field(Field::Down, self.down)?;
+        j.u64_field(Field::TotalUp, self.total_up)?;
+        j.u64_field(Field::TotalDown, self.total_down)?;
+        j.end_obj()
+    }
+}
+
+fn report_network(
+    monitor: &mut Monitor,
+    net_entries: &[net::NetInfo],
+    config: &Config,
+    wall_time: impl FnOnce() -> std::time::SystemTime,
+) -> NetReport {
+    let mut net_up: u64 = 0;
+    let mut net_down: u64 = 0;
+    let mut net_total_up: u64 = 0;
+    let mut net_total_down: u64 = 0;
+    let mut tx_delta = 0u64;
+    let mut rx_delta = 0u64;
+    for ni in net_entries {
+        net_up = net_up.saturating_add(ni.up);
+        net_down = net_down.saturating_add(ni.down);
+        net_total_up = net_total_up.saturating_add(ni.total_up);
+        net_total_down = net_total_down.saturating_add(ni.total_down);
+        tx_delta = tx_delta.saturating_add(ni.delta_up);
+        rx_delta = rx_delta.saturating_add(ni.delta_down);
+    }
+
+    // Rates and monthly bytes share one per-NIC baseline. Raw totals remain
+    // untouched when monthly accounting is disabled.
+    if let Some(ref mut ns) = monitor.netstatic {
+        ns.update(tx_delta, rx_delta);
+
+        // Roll over to the current billing month if the day boundary passed.
+        ns.maybe_reset_at(config, wall_time());
+
+        // Replace the wire-format totals with the persisted month-to-date.
+        net_total_up = ns.tx_bytes;
+        net_total_down = ns.rx_bytes;
+    }
+
+    NetReport {
+        up: net_up,
+        down: net_down,
+        total_up: net_total_up,
+        total_down: net_total_down,
+    }
+}
+
+fn persist_network(monitor: &mut Monitor) {
+    if let Some(ref ns) = monitor.netstatic {
+        // Persist on every tick — the file is a single-line JSON (~100 B),
+        // so the I/O cost is negligible relative to a 1 s monitoring cadence.
+        match ns.save() {
+            Ok(()) if monitor.netstatic_save_failed => {
+                eprintln!("[komari] monthly traffic persistence recovered");
+                monitor.netstatic_save_failed = false;
+            }
+            Ok(()) => {}
+            Err(error) if !monitor.netstatic_save_failed => {
+                eprintln!(
+                    "[komari] WARN: monthly traffic cannot be persisted; totals may reset after restart: {error}"
+                );
+                monitor.netstatic_save_failed = true;
+            }
+            Err(_) => {}
         }
     }
-    (up_delta, down_delta)
 }
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod net_replay;
 
 fn sanitize_percent(value: f64) -> f64 {
     if value.is_nan() {
@@ -519,6 +510,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn report_cpu_wire_is_usage_only_with_existing_minimum() {
+        for (usage, expected) in [
+            (0.0, br#"{"cpu":{"usage":0.001}}"#.as_slice()),
+            (42.5, br#"{"cpu":{"usage":42.5}}"#.as_slice()),
+        ] {
+            let mut buf = [0; 128];
+            let mut j = JsonBuf::new(&mut buf);
+            j.begin_obj().unwrap();
+            write_cpu_usage(&mut j, usage).unwrap();
+            j.end_obj().unwrap();
+            assert_eq!(j.finish(), expected);
+        }
+    }
+
+    #[test]
     fn sanitize_percent_bounds_metric_percentages() {
         assert_eq!(sanitize_percent(-10.0), 0.0);
         assert_eq!(sanitize_percent(0.001), 0.001);
@@ -533,34 +539,5 @@ mod tests {
         assert_eq!(sanitize_used_total(100, 40), (100, 40));
         assert_eq!(sanitize_used_total(100, 140), (100, 100));
         assert_eq!(sanitize_used_total(0, 140), (0, 0));
-    }
-
-    #[test]
-    fn netstatic_deltas_survive_interface_removal_addition_and_reset() {
-        let prev = vec![
-            ("eth0".to_string(), 1000, 2000),
-            ("wg0".to_string(), 500, 600),
-        ];
-        // wg0 disappears (aggregate drops), eth0 increments, eth1 newly appears.
-        let curr = vec![
-            ("eth0".to_string(), 1250, 2300),
-            ("eth1".to_string(), 9999, 8888),
-        ];
-        assert_eq!(compute_netstatic_deltas(&prev, &curr), (250, 300));
-        // Counter reset on eth0 saturates to 0 rather than wrapping near u64::MAX.
-        let reset = vec![("eth0".to_string(), 100, 50)];
-        assert_eq!(compute_netstatic_deltas(&prev, &reset), (0, 0));
-
-        // Distinct Windows LUID keys keep two long-named adapters (that truncate
-        // to the same 15-byte display name) completely isolated even when reordered.
-        let win_prev = vec![
-            ("luid:0000000000000001".to_string(), 200, 100),
-            ("luid:0000000000000002".to_string(), 2000, 1000),
-        ];
-        let win_curr = vec![
-            ("luid:0000000000000002".to_string(), 2400, 1300),
-            ("luid:0000000000000001".to_string(), 275, 150),
-        ];
-        assert_eq!(compute_netstatic_deltas(&win_prev, &win_curr), (475, 350));
     }
 }

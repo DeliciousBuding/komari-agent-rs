@@ -2,9 +2,9 @@
 // komari-agent-rs: macOS CPU metrics — host_processor_info + sysctlbyname FFI.
 #![cfg(target_os = "macos")]
 
-use super::usage_from_ticks;
+use super::{CpuIdentity, PrevCpu};
 use crate::arena::ScratchArena;
-use std::io;
+use std::{ffi::CStr, io};
 
 #[derive(Debug)]
 pub enum MetricErr {
@@ -15,21 +15,6 @@ impl From<io::Error> for MetricErr {
     fn from(e: io::Error) -> Self {
         MetricErr::Io(e)
     }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PrevCpu {
-    pub total: u64,
-    pub idle: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct CpuInfo<'a> {
-    pub name: &'a str,
-    pub cores: u32,
-    pub physical_cores: u32,
-    pub arch: &'a str,
-    pub usage: f64,
 }
 
 // ── Mach FFI (libSystem) ─────────────────────────────────────────────────────
@@ -71,11 +56,11 @@ unsafe extern "C" {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-unsafe fn sysctl_str<'a>(name: &str, buf: &'a mut [u8]) -> Option<&'a str> {
+unsafe fn sysctl_str<'a>(name: &CStr, buf: &'a mut [u8]) -> Option<&'a str> {
     let mut len = buf.len();
     let ret = unsafe {
         sysctlbyname(
-            name.as_ptr(),
+            name.as_ptr().cast(),
             buf.as_mut_ptr(),
             &mut len,
             std::ptr::null(),
@@ -92,12 +77,12 @@ unsafe fn sysctl_str<'a>(name: &str, buf: &'a mut [u8]) -> Option<&'a str> {
     std::str::from_utf8(&buf[..end]).ok()
 }
 
-unsafe fn sysctl_u32(name: &str) -> Option<u32> {
+unsafe fn sysctl_u32(name: &CStr) -> Option<u32> {
     let mut val: u32 = 0;
     let mut len = std::mem::size_of::<u32>();
     let ret = unsafe {
         sysctlbyname(
-            name.as_ptr(),
+            name.as_ptr().cast(),
             (&mut val) as *mut u32 as *mut u8,
             &mut len,
             std::ptr::null(),
@@ -107,12 +92,12 @@ unsafe fn sysctl_u32(name: &str) -> Option<u32> {
     if ret == 0 { Some(val) } else { None }
 }
 
-unsafe fn sysctl_u64(name: &str) -> Option<u64> {
+unsafe fn sysctl_u64(name: &CStr) -> Option<u64> {
     let mut val: u64 = 0;
     let mut len = std::mem::size_of::<u64>();
     let ret = unsafe {
         sysctlbyname(
-            name.as_ptr(),
+            name.as_ptr().cast(),
             (&mut val) as *mut u64 as *mut u8,
             &mut len,
             std::ptr::null(),
@@ -124,12 +109,8 @@ unsafe fn sysctl_u64(name: &str) -> Option<u64> {
 
 // ── collect_cpu ─────────────────────────────────────────────────────────────
 
-/// Collect CPU metrics: model name via sysctl, core counts via sysctl, and
-/// usage percentage via host_processor_info delta.
-pub fn collect_cpu<'a>(
-    arena: &'a mut ScratchArena,
-    prev: &mut PrevCpu,
-) -> Result<CpuInfo<'a>, MetricErr> {
+/// Sample aggregate CPU ticks without querying hardware identity.
+pub fn sample_usage(prev: &mut PrevCpu) -> Result<f64, MetricErr> {
     // ── CPU usage via host_processor_info (Mach) ──
     let host = unsafe { mach_host_self() };
 
@@ -157,7 +138,7 @@ pub fn collect_cpu<'a>(
 
         let mut total_ticks: u64 = 0;
         let mut idle_ticks: u64 = 0;
-        for chunk in slice.chunks_exact(CPU_STATE_MAX) {
+        for chunk in slice.as_chunks::<CPU_STATE_MAX>().0 {
             // USER + SYSTEM + IDLE + NICE
             let user = chunk[0] as u32 as u64;
             let sys = chunk[1] as u32 as u64;
@@ -171,10 +152,7 @@ pub fn collect_cpu<'a>(
             idle_ticks = idle_ticks.saturating_add(idle);
         }
 
-        let u = usage_from_ticks(prev.total, prev.idle, total_ticks, idle_ticks);
-
-        prev.total = total_ticks;
-        prev.idle = idle_ticks;
+        let u = prev.observe(total_ticks, idle_ticks);
 
         // Free the processor info array from the current task's address space.
         let dealloc_kr = unsafe {
@@ -202,30 +180,23 @@ pub fn collect_cpu<'a>(
         0.0
     };
 
+    Ok(usage)
+}
+
+pub fn collect_identity(arena: &mut ScratchArena) -> Result<CpuIdentity<'_>, MetricErr> {
     // ── CPU name via sysctl ──
     let mut name_buf = [0u8; 256];
-    let cpu_name = unsafe { sysctl_str("machdep.cpu.brand_string", &mut name_buf) }
-        .unwrap_or("Unknown")
-        .to_string();
+    let cpu_name =
+        unsafe { sysctl_str(c"machdep.cpu.brand_string", &mut name_buf) }.unwrap_or("Unknown");
 
     // ── Core counts via sysctl ──
-    let physical_cores = unsafe { sysctl_u32("hw.physicalcpu") }.unwrap_or(1);
-    let logical_cores = unsafe { sysctl_u32("hw.logicalcpu") }.unwrap_or(physical_cores);
+    let physical_cores = unsafe { sysctl_u32(c"hw.physicalcpu") }.unwrap_or(1);
+    let logical_cores = unsafe { sysctl_u32(c"hw.logicalcpu") }.unwrap_or(physical_cores);
 
-    // Arena-alloc strings (same pattern as Linux/Windows)
-    let nb = cpu_name.as_bytes();
-    let ab = std::env::consts::ARCH.as_bytes();
-    let buf = arena.alloc_bytes(nb.len() + ab.len());
-    buf[..nb.len()].copy_from_slice(nb);
-    buf[nb.len()..].copy_from_slice(ab);
-    let name_ref = unsafe { std::str::from_utf8_unchecked(&buf[..nb.len()]) };
-    let arch_ref = unsafe { std::str::from_utf8_unchecked(&buf[nb.len()..]) };
-
-    Ok(CpuInfo {
-        name: name_ref,
+    Ok(CpuIdentity {
+        name: arena.alloc_str(cpu_name),
         cores: logical_cores,
         physical_cores,
-        arch: arch_ref,
-        usage,
+        arch: std::env::consts::ARCH,
     })
 }

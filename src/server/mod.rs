@@ -104,11 +104,10 @@ pub(super) fn update_basic_info(
 /// ipv6, mem_total, swap_total, disk_total, gpu_name, virtualization, version.
 fn collect_basic_info(config: &Config) -> Vec<u8> {
     let mut arena = crate::arena::ScratchArena::new();
-    let mut prev_cpu = crate::monitor::cpu::PrevCpu::default();
     let mut buf = vec![0u8; 2048];
     let len = {
         let mut j = crate::json::JsonBuf::new(&mut buf);
-        let _ = encode_basic_info(&mut j, &mut arena, &mut prev_cpu, config);
+        let _ = encode_basic_info(&mut j, &mut arena, config);
         j.finish().len()
     };
     buf.truncate(len);
@@ -120,27 +119,11 @@ fn collect_basic_info(config: &Config) -> Vec<u8> {
 fn encode_basic_info(
     j: &mut crate::json::JsonBuf,
     arena: &mut crate::arena::ScratchArena,
-    prev_cpu: &mut crate::monitor::cpu::PrevCpu,
     config: &Config,
 ) -> Result<(), crate::json::JsonErr> {
     use crate::json::Field;
 
-    // CPU (name/cores/arch — usage is ignored here, it lives in the report).
-    let cpu = match crate::monitor::cpu::collect_cpu(arena, prev_cpu) {
-        Ok(info) => info,
-        Err(_) => {
-            let fb = arena.alloc_bytes(7);
-            fb.copy_from_slice(b"Unknown");
-            let fb_str = unsafe { std::str::from_utf8_unchecked(fb) };
-            crate::monitor::cpu::CpuInfo {
-                name: fb_str,
-                cores: 0,
-                physical_cores: 0,
-                arch: fb_str,
-                usage: 0.0,
-            }
-        }
-    };
+    let cpu = crate::monitor::cpu::collect_identity(arena).unwrap_or_default();
 
     let os = crate::monitor::os::collect();
     let mem = crate::monitor::mem::collect(config);
@@ -154,10 +137,7 @@ fn encode_basic_info(
     let virt = crate::monitor::virtualization::detect();
 
     j.begin_obj()?;
-    j.str_field(Field::CpuName, cpu.name)?;
-    j.u64_field(Field::CpuCores, cpu.cores as u64)?;
-    j.u64_field(Field::CpuPhysicalCores, cpu.physical_cores as u64)?;
-    j.str_field(Field::Arch, cpu.arch)?;
+    write_cpu_identity(j, cpu)?;
     j.str_field(Field::Os, &os.name)?;
     j.str_field(Field::KernelVersion, &os.kernel_version)?;
     j.str_field(Field::Ipv4, ipv4.as_deref().unwrap_or(""))?;
@@ -170,6 +150,40 @@ fn encode_basic_info(
     j.str_field(Field::Version, env!("CARGO_PKG_VERSION"))?;
     j.end_obj()?;
     Ok(())
+}
+
+fn write_cpu_identity(
+    j: &mut crate::json::JsonBuf,
+    cpu: crate::monitor::cpu::CpuIdentity<'_>,
+) -> Result<(), crate::json::JsonErr> {
+    use crate::json::Field;
+    j.str_field(Field::CpuName, cpu.name)?;
+    j.u64_field(Field::CpuCores, cpu.cores as u64)?;
+    j.u64_field(Field::CpuPhysicalCores, cpu.physical_cores as u64)?;
+    j.str_field(Field::Arch, cpu.arch)
+}
+
+#[cfg(test)]
+#[test]
+fn basic_info_cpu_wire_has_identity_only_without_native_io() {
+    let mut buf = [0; 128];
+    let mut j = crate::json::JsonBuf::new(&mut buf);
+    j.begin_obj().unwrap();
+    write_cpu_identity(
+        &mut j,
+        crate::monitor::cpu::CpuIdentity {
+            name: "Fixture CPU",
+            cores: 8,
+            physical_cores: 4,
+            arch: "fixture",
+        },
+    )
+    .unwrap();
+    j.end_obj().unwrap();
+    assert_eq!(
+        j.finish(),
+        br#"{"cpu_name":"Fixture CPU","cpu_cores":8,"cpu_physical_cores":4,"arch":"fixture"}"#
+    );
 }
 
 fn build_basic_info_v2(config: &Config) -> Vec<u8> {

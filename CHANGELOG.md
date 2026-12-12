@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Avoid traffic spikes and duplicate monthly bytes when a network adapter
+  briefly reports zero, then restores its counters. Suppress the rate on
+  wake when wall time advances over 15 seconds more than monotonic time.
+
 ## v0.8.0 (2026-11-29)
 
 - **GPU compatibility:** Reporting fractional GPU temperatures requires Komari server **>= 1.6.2**. Upgrade the server before enabling these reports. Whole-degree readings keep their existing integer encoding.

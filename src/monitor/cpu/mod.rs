@@ -3,6 +3,41 @@
 
 #![allow(unused_imports)]
 
+/// The CPU report's per-run delta; static hardware inquiries never change it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PrevCpu {
+    total: u64,
+    idle: u64,
+}
+
+impl PrevCpu {
+    fn observe(&mut self, total: u64, idle: u64) -> f64 {
+        let usage = usage_from_ticks(self.total, self.idle, total, idle);
+        self.total = total;
+        self.idle = idle;
+        usage
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CpuIdentity<'a> {
+    pub name: &'a str,
+    pub cores: u32,
+    pub physical_cores: u32,
+    pub arch: &'a str,
+}
+
+impl Default for CpuIdentity<'_> {
+    fn default() -> Self {
+        Self {
+            name: "Unknown",
+            cores: 0,
+            physical_cores: 0,
+            arch: "Unknown",
+        }
+    }
+}
+
 pub(crate) fn usage_from_ticks(prev_total: u64, prev_idle: u64, total: u64, idle: u64) -> f64 {
     let total_delta = match total.checked_sub(prev_total) {
         Some(delta) if prev_total > 0 && delta > 0 => delta,
@@ -22,14 +57,14 @@ pub mod macos;
 pub mod windows;
 
 #[cfg(target_os = "freebsd")]
-pub use freebsd::{CpuInfo, MetricErr, PrevCpu, collect_cpu};
+pub use freebsd::{collect_identity, sample_usage};
 #[cfg(target_os = "linux")]
 #[allow(unused_imports)]
-pub use linux::{CpuInfo, MetricErr, PrevCpu, collect_cpu};
+pub use linux::{collect_identity, sample_usage};
 #[cfg(target_os = "macos")]
-pub use macos::{CpuInfo, MetricErr, PrevCpu, collect_cpu};
+pub use macos::{collect_identity, sample_usage};
 #[cfg(windows)]
-pub use windows::{CpuInfo, PrevCpu, collect_cpu};
+pub use windows::{collect_identity, sample_usage};
 
 // ── Stub for unsupported platforms ──────────────────────────────────────────
 #[cfg(not(any(
@@ -38,7 +73,7 @@ pub use windows::{CpuInfo, PrevCpu, collect_cpu};
     target_os = "macos",
     target_os = "freebsd"
 )))]
-pub use stub::{CpuInfo, PrevCpu, collect_cpu};
+pub use stub::{collect_identity, sample_usage};
 
 #[cfg(not(any(
     target_os = "linux",
@@ -61,40 +96,60 @@ mod stub {
         }
     }
 
-    #[derive(Debug, Clone, Copy, Default)]
-    pub struct PrevCpu {
-        pub total: u64,
-        pub idle: u64,
+    pub fn sample_usage(_prev: &mut super::PrevCpu) -> Result<f64, MetricErr> {
+        Ok(0.001)
     }
 
-    #[derive(Debug, Clone, Copy)]
-    pub struct CpuInfo<'a> {
-        pub name: &'a str,
-        pub cores: u32,
-        pub physical_cores: u32,
-        pub arch: &'a str,
-        pub usage: f64,
-    }
-
-    pub fn collect_cpu<'a>(
-        arena: &'a mut ScratchArena,
-        prev: &mut PrevCpu,
-    ) -> Result<CpuInfo<'a>, MetricErr> {
-        *prev = PrevCpu { total: 1, idle: 0 };
-        let name = arena.alloc_str("Unknown");
-        Ok(CpuInfo {
-            name,
-            cores: 0,
-            physical_cores: 0,
-            arch: name,
-            usage: 0.001,
-        })
+    pub fn collect_identity(
+        _arena: &mut ScratchArena,
+    ) -> Result<super::CpuIdentity<'_>, MetricErr> {
+        Ok(super::CpuIdentity::default())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::usage_from_ticks;
+
+    // Compare the real report's CPU collector, not process startup or I/O transport.
+    #[test]
+    #[ignore = "opt-in same-host CPU collector microbenchmark"]
+    fn cpu_hot_path_benchmark() {
+        use crate::arena::ScratchArena;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const SAMPLES: usize = 11;
+        const TICKS: u128 = 800;
+        let mut prev = super::PrevCpu::default();
+        let mut arena = ScratchArena::new();
+        let mut sample = || {
+            arena.reset();
+            let before = arena.remaining();
+            let usage =
+                super::sample_usage(black_box(&mut prev)).expect("read native CPU collector");
+            black_box(usage);
+            before - arena.remaining()
+        };
+        let mut arena_bytes = 0;
+        for _ in 0..64 {
+            arena_bytes = sample();
+        }
+        let mut ns = [0; SAMPLES];
+        for time in &mut ns {
+            let start = Instant::now();
+            for _ in 0..TICKS {
+                black_box(sample());
+            }
+            *time = start.elapsed().as_nanos() / TICKS;
+        }
+        ns.sort_unstable();
+        println!(
+            "cpu_hot_path batches={SAMPLES} ticks_per_batch={TICKS} median_ns={} p90_ns={} scratch_bytes={arena_bytes}",
+            ns[SAMPLES / 2],
+            ns[9],
+        );
+    }
 
     #[test]
     fn usage_from_ticks_bounds_normal_delta() {

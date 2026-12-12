@@ -1,5 +1,5 @@
 # Testing
-Last updated: 2026-11-29
+Last updated: 2026-12-12
 
 CI is the primary validation path. Local development uses `cargo check --locked` and focused regressions; full release validation runs on the workflow matrix.
 
@@ -20,6 +20,7 @@ PR CI checks individual features, runs tests on Linux, Windows and both macOS ar
 | JSON/config | UTF-8, escapes/surrogates, malformed fields, duplicate keys, bounded input/nesting, precise GPU float encoding, deterministic fuzzing and redacted diagnostics |
 | Processes | Timeout, inherited pipes, large stdin/both output streams, output cap, exit code, Unicode, spawn errors and descendant cleanup |
 | NIC selection | Go prefix/include/exclude priority, whole-name globs, Unicode/classes; Windows aliases, inactive counters, NDIS/LUID de-duplication, `MIB_IF_ROW2` and `IP_ADAPTER_ADDRESSES` SDK offsets, counter-reset saturation |
+| NIC counters | Synthetic drops and rebounds, independent TX/RX deltas, resets after 30 active samples, missing adapters (24h in spare slots), clock skew and Windows LUID reordering |
 | Linux CPU | ARM IDs/heterogeneous names, topology, guest accounting, checked jiffy/meminfo overflow, `HOST_PROC` uptime, streaming `/proc/net/*` counts and successful-read caching |
 | Linux disk/GPU | Synthetic mount tables, decoded paths passed to `statfs` on temporary directories, mount filters and device deduplication, synthetic sysfs trees and decimal NVIDIA temperatures |
 | Updates | API formatting, exact assets/checksums, HTTPS redirects, authentication stripping, framing/caps and rollback |
@@ -30,6 +31,32 @@ PR CI checks individual features, runs tests on Linux, Windows and both macOS ar
 | TLS | Normal chain, wrong name, expiry, unknown issuer and all eight distrusted public keys |
 
 The subprocess test executable contains an ignored child-process fixture invoked by the parent tests. Its ignored marker is intentional, not a skipped behavior assertion.
+
+## CPU collector microbenchmark
+
+Run `cargo test --release --locked --all-features cpu_hot_path_benchmark -- --ignored --nocapture`
+on the same host and compiler for both revisions. The test warms the native collector
+and reports median/P90 of 11 batches, plus per-sample scratch bytes. Use identical
+release profile overrides if comparing revisions. This is collector timing, not
+full-agent CPU or dashboard latency.
+
+## NIC replay and monthly totals
+
+```sh
+cargo test --locked --all-features reported_network_replay -- --nocapture
+cargo test --release --locked --all-features network_replay_benchmark -- --ignored --nocapture
+```
+
+The same synthetic byte counters enter the Windows MIB table reader or Linux
+`/proc/net/dev` parser. The replay checks all four integer `network` fields
+and reloads a private temporary ledger at every tick. It includes a transient
+reset, a missing adapter returning with its old counters, and UTC rollover.
+Raw totals (monthly accounting disabled) still reflect the current adapters.
+
+The benchmark measures collector parsing, accounting and JSON encoding for
+1, 4 and 16 synthetic interfaces, with and without monthly accounting. It
+does not time native I/O, ledger writes or the whole agent. Keep the compiler,
+profile overrides and host fixed and alternate revisions when comparing.
 
 ## TLS fixtures
 
