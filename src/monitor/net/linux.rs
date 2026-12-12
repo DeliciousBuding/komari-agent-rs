@@ -5,14 +5,11 @@
 //! and computes per-second upload/download speeds via delta from the
 //! previous monitoring tick.
 
-// NetInfo exposes its inline name buffer through a public accessor; the raw
-// fields are part of the self-contained struct layout and not read directly.
-#![allow(dead_code)]
-
+use super::{NetInfo, PrevNetSnapshot};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crate::arena::{MAX_NETWORKS, SmallVec};
 use crate::config::Config;
@@ -22,79 +19,6 @@ use crate::config::Config;
 /// `/proc/net/dev` read failure) surfaces prominently in the journal without
 /// spamming it every monitoring tick.
 static NET_EMPTY_WARNED: AtomicBool = AtomicBool::new(false);
-
-/// Per-interface network statistics for a single monitoring tick.
-///
-/// Interface names are stored inline (`[u8; 16]` — Linux IFNAMSIZ = 16) and
-/// exposed via [`name()`](NetInfo::name).  No arena borrow needed; each
-/// `NetInfo` is fully self-contained.
-pub struct NetInfo {
-    name_buf: [u8; 16],
-    name_len: u8,
-    /// Upload speed this tick, bytes/sec.
-    pub up: u64,
-    /// Download speed this tick, bytes/sec.
-    pub down: u64,
-    /// Cumulative bytes sent since boot (raw counter).
-    pub total_up: u64,
-    /// Cumulative bytes received since boot (raw counter).
-    pub total_down: u64,
-}
-
-impl NetInfo {
-    /// Interface name (e.g. "eth0", "ens3").
-    #[inline]
-    pub fn name(&self) -> &str {
-        std::str::from_utf8(&self.name_buf[..self.name_len as usize]).unwrap_or("?")
-    }
-}
-
-// ── Previous snapshot: stores per-interface cumulative counters ───────────────
-
-/// Fixed-size store of previous-tick counter values for delta calculation.
-///
-/// Interface names are stored inline as `[u8; 16]`.  A single timestamp covers
-/// the whole snapshot — all interfaces are sampled atomically from `/proc/net/dev`.
-pub struct PrevNetSnapshot {
-    names: [[u8; 16]; MAX_NETWORKS],
-    name_lens: [u8; MAX_NETWORKS],
-    rx: [u64; MAX_NETWORKS],
-    tx: [u64; MAX_NETWORKS],
-    ts: Instant,
-    len: u8,
-}
-
-impl PrevNetSnapshot {
-    pub fn new() -> Self {
-        Self {
-            names: [[0u8; 16]; MAX_NETWORKS],
-            name_lens: [0u8; MAX_NETWORKS],
-            rx: [0u64; MAX_NETWORKS],
-            tx: [0u64; MAX_NETWORKS],
-            ts: Instant::now(),
-            len: 0,
-        }
-    }
-
-    /// Look up a previous counter value by interface name.
-    fn get(&self, name: &str) -> Option<(u64, u64, Instant)> {
-        let b = name.as_bytes();
-        for i in 0..self.len as usize {
-            if self.name_lens[i] as usize == b.len() && self.names[i][..b.len()] == *b {
-                return Some((self.rx[i], self.tx[i], self.ts));
-            }
-        }
-        None
-    }
-}
-
-/// Safe counter delta: returns `current - previous` when the counter has not
-/// wrapped, and 0 when it has (e.g. after a reboot or u64 overflow).  This
-/// prevents `wrapping_sub` from producing garbage rates on wraparound.
-#[inline]
-fn safe_delta(current: u64, previous: u64) -> u64 {
-    current.saturating_sub(previous)
-}
 
 // ── Parsing helpers ───────────────────────────────────────────────────────────
 
@@ -137,9 +61,7 @@ use super::include_nic;
 /// Speeds are computed as the delta from the previous call divided by elapsed
 /// time.  On the first call all speeds are 0.
 pub fn collect(config: &Config, prev: &mut PrevNetSnapshot) -> SmallVec<NetInfo, MAX_NETWORKS> {
-    let mut out = SmallVec::new();
     let now = Instant::now();
-
     let file = match File::open("/proc/net/dev") {
         Ok(f) => f,
         Err(err) => {
@@ -148,22 +70,26 @@ pub fn collect(config: &Config, prev: &mut PrevNetSnapshot) -> SmallVec<NetInfo,
                     "[komari] WARN: failed to open /proc/net/dev: {err} — net metrics will be zeros"
                 );
             }
-            return out;
+            return SmallVec::new();
         }
     };
+    collect_reader(BufReader::new(file), config, prev, now, SystemTime::now)
+}
 
-    // Staging buffers for the next snapshot (written back to `prev` at end).
-    let mut nn = [[0u8; 16]; MAX_NETWORKS];
-    let mut nl = [0u8; MAX_NETWORKS];
-    let mut nr = [0u64; MAX_NETWORKS];
-    let mut nt = [0u64; MAX_NETWORKS];
-    let mut nc: u8 = 0;
+fn collect_reader(
+    reader: impl BufRead,
+    config: &Config,
+    prev: &mut PrevNetSnapshot,
+    now: Instant,
+    wall_time: impl FnOnce() -> SystemTime,
+) -> SmallVec<NetInfo, MAX_NETWORKS> {
+    let mut out = SmallVec::new();
 
     // Include the rejected count in the empty-selection diagnostic, including
     // upstream hard exclusions as well as user patterns.
     let mut filtered_interfaces = 0usize;
 
-    for line in BufReader::new(file).lines().skip(2) {
+    for line in reader.lines().skip(2) {
         let line = match line {
             Ok(l) => l,
             Err(_) => continue,
@@ -183,54 +109,11 @@ pub fn collect(config: &Config, prev: &mut PrevNetSnapshot) -> SmallVec<NetInfo,
         let rx = nums[0]; // bytes received
         let tx = nums[8]; // bytes sent
 
-        // Compute per-second speeds from previous snapshot.
-        let (up, down) = match prev.get(name) {
-            Some((prx, ptx, pts)) => {
-                let secs = now.duration_since(pts).as_secs_f64();
-                if secs < 0.001 {
-                    (0, 0)
-                } else {
-                    (
-                        (safe_delta(tx, ptx) as f64 / secs) as u64,
-                        (safe_delta(rx, prx) as f64 / secs) as u64,
-                    )
-                }
-            }
-            None => (0, 0),
-        };
-
-        // Copy interface name into inline storage.
-        let b = name.as_bytes();
-        let n = b.len().min(15);
-        let mut name_buf = [0u8; 16];
-        name_buf[..n].copy_from_slice(&b[..n]);
-
-        let _ = out.push(NetInfo {
-            name_buf,
-            name_len: n as u8,
-            up,
-            down,
-            total_up: tx,
-            total_down: rx,
-        });
-
-        // Record this interface for the next tick's snapshot.
-        if (nc as usize) < MAX_NETWORKS {
-            nn[nc as usize][..n].copy_from_slice(&b[..n]);
-            nl[nc as usize] = n as u8;
-            nr[nc as usize] = rx;
-            nt[nc as usize] = tx;
-            nc += 1;
+        if out.push(NetInfo::new(name, tx, rx)).is_err() {
+            break;
         }
     }
-
-    // Commit the new snapshot for the next call.
-    prev.names = nn;
-    prev.name_lens = nl;
-    prev.rx = nr;
-    prev.tx = nt;
-    prev.ts = now;
-    prev.len = nc;
+    prev.update(out.as_mut_slice(), now, wall_time());
 
     if out.is_empty() && !NET_EMPTY_WARNED.swap(true, Ordering::Relaxed) {
         eprintln!(
@@ -242,4 +125,29 @@ pub fn collect(config: &Config, prev: &mut PrevNetSnapshot) -> SmallVec<NetInfo,
     }
 
     out
+}
+
+#[cfg(test)]
+pub(crate) struct ReplaySnapshot(String);
+
+#[cfg(test)]
+impl ReplaySnapshot {
+    pub(crate) fn new(counters: &[(u8, u64, u64)]) -> Self {
+        use std::fmt::Write;
+        let mut proc = String::from("Inter-| Receive | Transmit\n face | bytes   | bytes\n");
+        for &(id, tx, rx) in counters {
+            writeln!(&mut proc, " eth{id}: {rx} 0 0 0 0 0 0 0 {tx} 0 0 0 0 0 0 0").unwrap();
+        }
+        Self(proc)
+    }
+
+    pub(crate) fn collect(
+        &self,
+        config: &Config,
+        prev: &mut PrevNetSnapshot,
+        now: Instant,
+        wall: SystemTime,
+    ) -> SmallVec<NetInfo, MAX_NETWORKS> {
+        collect_reader(self.0.as_bytes(), config, prev, now, || wall)
+    }
 }

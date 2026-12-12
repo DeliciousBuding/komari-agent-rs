@@ -148,11 +148,18 @@ impl NetStatic {
     /// When a reset fires, `month` advances to the current UTC month and both
     /// byte counters return to zero.
     pub fn maybe_reset(&mut self, config: &Config) {
+        self.maybe_reset_at(config, SystemTime::now());
+    }
+
+    pub(super) fn maybe_reset_at(&mut self, config: &Config, wall: SystemTime) {
         if config.month_rotate == 0 {
             return;
         }
 
-        let now = unix_secs();
+        let now = wall
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let current_month = format_month(now);
 
         // Only reset when the calendar month string actually differs.

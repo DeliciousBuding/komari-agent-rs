@@ -1,14 +1,27 @@
 # Upstream tracking and open work
-Last updated: 2026-11-29
+Last updated: 2026-12-12
 
 ## Reviewed references
 
-| Project | Stable | Reviewed main |
+| Project | Stable | Previously reviewed main |
 |---|---|---|
 | Go agent | 1.6.20, efe34d5dcb1ce831cffb2b534b9385d1768fbb1f | 0be05ea368fe9d64c1fdb221fefc5ca5bd7bf3b8 |
 | Komari server | 1.6.2, ae1ae2a2e2df78dfdc262639f6d20734fd9dacbb | d47a0516fc73c0e30355ab7ac2836363cd2a2a38 |
 
 The server's `protocol/v2` and its dispatcher/handlers define the active wire contract. A standalone protocol repository or an unused DTO does not establish an implemented feature.
+
+## December main-branch review
+
+The stable tags above are unchanged. The following is a targeted review of
+[Go main through 495f1fb9](https://github.com/komari-monitor/komari-agent/compare/0be05ea368fe9d64c1fdb221fefc5ca5bd7bf3b8...495f1fb946eb6aa24a70c1905480e7abf126f769)
+and [server main through 29d7b9e0](https://github.com/komari-monitor/komari/compare/d47a0516fc73c0e30355ab7ac2836363cd2a2a38...29d7b9e0cc2468d9b8be7695a9b2a89d01f47ed5),
+not a release or a claim of full parity.
+
+- The Rust sampler now follows [Go's counter rebound semantics](https://github.com/komari-monitor/komari-agent/commit/7c6684ddf53b882163dcb7d346325d52e0496ece).
+  One fixed-size history drives rates and monthly totals. Active interfaces take
+  precedence over absent ones; the server's traffic ledger is separate.
+- Still open: macOS APFS container deduplication and racing dashboard TCP
+  connections across IP families. Staggered DNS lookups do not race connections.
 
 ## Decisions through 0.7 / post-0.7 upstream reconciliation
 
@@ -28,7 +41,12 @@ startupConfig and switchVersion are released server features in 1.6.0, not merel
 
 ## Remaining scope
 
-Btrfs qgroup quota reporting (upstream Go PR #130) remains open upstream and combines automatic quota detection with a background filesystem scan; it is not merged here. Network-test/iperf/trace DTOs still do not establish a live server contract.
+[Btrfs quota support](https://github.com/komari-monitor/komari-agent/pull/130)
+merged into Go main, not the Rust agent. The Go `--disk-total` override also
+scans files to measure usage; changing only the denominator would be misleading.
+Go's `--zfs-pools` reads pool stats, unlike our Linux mount deduplication.
+Neither option is implemented here. Network-test/iperf/trace DTOs still do not
+establish a live server contract.
 
 Native FreeBSD execution, optional GPU hardware combinations and native terminal behavior require platform-specific testing beyond a successful release build. A lower fixed MSRV and universal RSS guarantee are not established.
 

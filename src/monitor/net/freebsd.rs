@@ -2,62 +2,12 @@
 #![cfg(target_os = "freebsd")]
 #![allow(dead_code)]
 
+use super::{NetInfo, PrevNetSnapshot};
 use std::ffi::CStr;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crate::arena::{MAX_NETWORKS, SmallVec};
 use crate::config::Config;
-
-/// Per-interface network statistics for a single monitoring tick.
-pub struct NetInfo {
-    name_buf: [u8; 16],
-    name_len: u8,
-    pub up: u64,
-    pub down: u64,
-    pub total_up: u64,
-    pub total_down: u64,
-}
-
-impl NetInfo {
-    #[inline]
-    pub fn name(&self) -> &str {
-        std::str::from_utf8(&self.name_buf[..self.name_len as usize]).unwrap_or("?")
-    }
-}
-
-// ── Previous snapshot ────────────────────────────────────────────────────────
-
-pub struct PrevNetSnapshot {
-    names: [[u8; 16]; MAX_NETWORKS],
-    name_lens: [u8; MAX_NETWORKS],
-    rx: [u64; MAX_NETWORKS],
-    tx: [u64; MAX_NETWORKS],
-    ts: Instant,
-    len: u8,
-}
-
-impl PrevNetSnapshot {
-    pub fn new() -> Self {
-        Self {
-            names: [[0u8; 16]; MAX_NETWORKS],
-            name_lens: [0u8; MAX_NETWORKS],
-            rx: [0u64; MAX_NETWORKS],
-            tx: [0u64; MAX_NETWORKS],
-            ts: Instant::now(),
-            len: 0,
-        }
-    }
-
-    fn get(&self, name: &str) -> Option<(u64, u64, Instant)> {
-        let b = name.as_bytes();
-        for i in 0..self.len as usize {
-            if self.name_lens[i] as usize == b.len() && self.names[i][..b.len()] == *b {
-                return Some((self.rx[i], self.tx[i], self.ts));
-            }
-        }
-        None
-    }
-}
 
 // ── FFI: getifaddrs / freeifaddrs (libc) ────────────────────────────────────
 
@@ -116,12 +66,6 @@ pub fn collect(config: &Config, prev: &mut PrevNetSnapshot) -> SmallVec<NetInfo,
         return out;
     }
 
-    let mut nn = [[0u8; 16]; MAX_NETWORKS];
-    let mut nl = [0u8; MAX_NETWORKS];
-    let mut nr = [0u64; MAX_NETWORKS];
-    let mut nt = [0u64; MAX_NETWORKS];
-    let mut nc: u8 = 0;
-
     let mut cur = ifa_head;
     while !cur.is_null() {
         let ifa = unsafe { &*cur };
@@ -165,57 +109,14 @@ pub fn collect(config: &Config, prev: &mut PrevNetSnapshot) -> SmallVec<NetInfo,
         let rx = ifd.ifi_ibytes;
         let tx = ifd.ifi_obytes;
 
-        // Compute per-second speeds from previous snapshot
-        let (up, down) = match prev.get(name) {
-            Some((prx, ptx, pts)) => {
-                let secs = now.duration_since(pts).as_secs_f64();
-                if secs < 0.001 {
-                    (0, 0)
-                } else {
-                    (
-                        (tx.saturating_sub(ptx) as f64 / secs) as u64,
-                        (rx.saturating_sub(prx) as f64 / secs) as u64,
-                    )
-                }
-            }
-            None => (0, 0),
-        };
-
-        // Copy interface name into inline storage
-        let b = name.as_bytes();
-        let n = b.len().min(15);
-        let mut name_buf = [0u8; 16];
-        name_buf[..n].copy_from_slice(&b[..n]);
-
-        let _ = out.push(NetInfo {
-            name_buf,
-            name_len: n as u8,
-            up,
-            down,
-            total_up: tx,
-            total_down: rx,
-        });
-
-        if (nc as usize) < MAX_NETWORKS {
-            nn[nc as usize][..n].copy_from_slice(&b[..n]);
-            nl[nc as usize] = n as u8;
-            nr[nc as usize] = rx;
-            nt[nc as usize] = tx;
-            nc += 1;
+        if out.push(NetInfo::new(name, tx, rx)).is_err() {
+            break;
         }
-
         cur = ifa.ifa_next;
     }
 
     unsafe { freeifaddrs(ifa_head) };
 
-    // Commit the new snapshot for the next call
-    prev.names = nn;
-    prev.name_lens = nl;
-    prev.rx = nr;
-    prev.tx = nt;
-    prev.ts = now;
-    prev.len = nc;
-
+    prev.update(out.as_mut_slice(), now, SystemTime::now());
     out
 }

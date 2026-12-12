@@ -1,5 +1,5 @@
 # Agent architecture
-Last updated: 2026-11-29
+Last updated: 2026-12-12
 
 The agent has one synchronous collection/control loop. HTTP pull and optional interactive terminals use auxiliary threads; there is no async runtime. The report encoder uses reusable stack buffers, while TLS, RPC envelopes, compression and some collectors allocate. Binary and memory measurements must name platform, features and workload.
 
@@ -18,6 +18,21 @@ The agent has one synchronous collection/control loop. HTTP pull and optional in
 | update | Feature-gated, verified release installation and restart behavior |
 
 Collectors do not manage node registration, server settings or transport policy. Event handlers enforce runtime permission gates even when a server sends an unadvertised capability.
+
+## Network sampling
+
+The four collectors feed one fixed-size history keyed by Windows LUID or Unix
+interface name. A drop saves the previous high for that direction. If the
+counter rebounds, only bytes above the high enter the monthly total and the
+instantaneous rate is zero. A genuine reset follows normal deltas below the
+high; 30 increasing samples expire the guard. A fast reset crossing the high
+sooner is indistinguishable from a rebound. Without monthly accounting,
+`totalUp` and `totalDown` still report raw counters. With monthly
+accounting on, both totals follow a local UTC-month ledger. The rollover
+sample carries no bytes into the new period; the existing aggregate cannot
+split bytes within an interval. Its file is not interchangeable with the
+[Go agent's timestamped per-interface history](https://github.com/komari-monitor/komari-agent/blob/1.6.20/monitoring/netstatic/static.go)
+or the server's own traffic ledger.
 
 ## Transport and scheduling
 
@@ -42,6 +57,7 @@ OS roots are loaded at process startup. rustls-webpki validates paths, server na
 
 | Input or operation | Bound |
 |---|---|
+| NIC history | 16 slots; absent adapters use only spare slots, for at most 24 hours of monotonic time |
 | HTTP control response | 1 MiB |
 | JSON configuration file | 1 MiB, 32-level shared validation bound, no duplicate keys |
 | WebSocket frame, reassembled message and inflated control message | 1 MiB each |

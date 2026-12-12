@@ -2,61 +2,11 @@
 #![cfg(windows)]
 #![allow(dead_code)]
 
-use std::time::Instant;
+use super::{NetInfo, PrevNetSnapshot};
+use std::time::{Instant, SystemTime};
 
 use crate::arena::{MAX_NETWORKS, SmallVec};
 use crate::config::Config;
-
-/// Per-interface network statistics for a single monitoring tick.
-pub struct NetInfo {
-    name_buf: [u8; 16],
-    name_len: u8,
-    /// Stable Windows interface LUID used to key per-interface baselines even
-    /// when long display names truncate identically in `name_buf`.
-    pub luid: u64,
-    pub up: u64,
-    pub down: u64,
-    pub total_up: u64,
-    pub total_down: u64,
-}
-
-impl NetInfo {
-    #[inline]
-    pub fn name(&self) -> &str {
-        std::str::from_utf8(&self.name_buf[..self.name_len as usize]).unwrap_or("?")
-    }
-}
-
-// ── Previous snapshot ────────────────────────────────────────────────────────
-
-pub struct PrevNetSnapshot {
-    luids: [u64; MAX_NETWORKS],
-    rx: [u64; MAX_NETWORKS],
-    tx: [u64; MAX_NETWORKS],
-    ts: Instant,
-    len: u8,
-}
-
-impl PrevNetSnapshot {
-    pub fn new() -> Self {
-        Self {
-            luids: [0u64; MAX_NETWORKS],
-            rx: [0u64; MAX_NETWORKS],
-            tx: [0u64; MAX_NETWORKS],
-            ts: Instant::now(),
-            len: 0,
-        }
-    }
-
-    fn get(&self, luid: u64) -> Option<(u64, u64, Instant)> {
-        for i in 0..self.len as usize {
-            if self.luids[i] == luid {
-                return Some((self.rx[i], self.tx[i], self.ts));
-            }
-        }
-        None
-    }
-}
 
 // ── FFI: iphlpapi.dll — MIB_IF_ROW2 / MIB_IF_TABLE2 ─────────────────────────
 // Offsets are the ground-truth x86_64 layout, obtained empirically via an
@@ -155,17 +105,6 @@ fn wide_to_utf8(wide: &[u16]) -> String {
     String::from_utf16(&wide[..end]).unwrap_or_else(|_| "Unknown".to_string())
 }
 
-fn fit_name(name: &str) -> ([u8; 16], u8) {
-    let b = name.as_bytes();
-    let mut n = b.len().min(15);
-    while !name.is_char_boundary(n) {
-        n -= 1;
-    }
-    let mut buf = [0u8; 16];
-    buf[..n].copy_from_slice(&b[..n]);
-    (buf, n as u8)
-}
-
 pub fn collect(config: &Config, prev: &mut PrevNetSnapshot) -> SmallVec<NetInfo, MAX_NETWORKS> {
     let mut out = SmallVec::new();
 
@@ -194,12 +133,17 @@ fn collect_rows(
     prev: &mut PrevNetSnapshot,
     now: Instant,
 ) -> SmallVec<NetInfo, MAX_NETWORKS> {
-    let mut out = SmallVec::new();
-    let mut luids = [0u64; MAX_NETWORKS];
-    let mut nr = [0u64; MAX_NETWORKS];
-    let mut nt = [0u64; MAX_NETWORKS];
-    let mut nc: u8 = 0;
+    collect_rows_at(rows, config, prev, now, SystemTime::now)
+}
 
+fn collect_rows_at(
+    rows: &[MIB_IF_ROW2],
+    config: &Config,
+    prev: &mut PrevNetSnapshot,
+    now: Instant,
+    wall_time: impl FnOnce() -> SystemTime,
+) -> SmallVec<NetInfo, MAX_NETWORKS> {
+    let mut out = SmallVec::<NetInfo, MAX_NETWORKS>::new();
     for row in rows {
         if row.interface_flags & FILTER_INTERFACE != 0 {
             continue;
@@ -211,54 +155,23 @@ fn collect_rows(
             continue;
         }
         // NDIS filter rows and duplicate LUIDs must not inflate traffic.
-        if luids[..nc as usize].contains(&row.interface_luid) {
+        if out.iter().any(|n| n.luid == row.interface_luid) {
             continue;
         }
 
-        let rx = row.in_octets;
-        let tx = row.out_octets;
-
-        let (down, up) = match prev.get(row.interface_luid) {
-            Some((prx, ptx, pts)) => {
-                let secs = now.duration_since(pts).as_secs_f64();
-                if secs < 0.001 {
-                    (0, 0)
-                } else {
-                    (
-                        (rx.saturating_sub(prx) as f64 / secs) as u64,
-                        (tx.saturating_sub(ptx) as f64 / secs) as u64,
-                    )
-                }
-            }
-            None => (0, 0),
-        };
-
-        let (name_buf, name_len) = fit_name(&name);
-
-        let _ = out.push(NetInfo {
-            name_buf,
-            name_len,
-            luid: row.interface_luid,
-            up,
-            down,
-            total_up: tx,
-            total_down: rx,
-        });
-
-        if (nc as usize) < MAX_NETWORKS {
-            luids[nc as usize] = row.interface_luid;
-            nr[nc as usize] = rx;
-            nt[nc as usize] = tx;
-            nc += 1;
+        if out
+            .push(NetInfo::new(
+                &name,
+                row.interface_luid,
+                row.out_octets,
+                row.in_octets,
+            ))
+            .is_err()
+        {
+            break;
         }
     }
-
-    prev.luids = luids;
-    prev.rx = nr;
-    prev.tx = nt;
-    prev.ts = now;
-    prev.len = nc;
-
+    prev.update(out.as_mut_slice(), now, wall_time());
     out
 }
 
@@ -334,6 +247,8 @@ mod tests {
         );
         assert_eq!((nets[0].down, nets[0].up), (300, 400));
         assert_eq!((nets[1].down, nets[1].up), (50, 75));
+        assert_eq!((nets[0].delta_down, nets[0].delta_up), (300, 400));
+        assert_eq!((nets[1].delta_down, nets[1].delta_up), (50, 75));
         // Counter reset must saturate to 0 instead of wrapping into ~u64::MAX.
         let reset = [row(1, "Ethernet adapter A", 0, 10, 20)];
         let nets = collect_rows(
@@ -346,12 +261,34 @@ mod tests {
     }
 
     #[test]
+    fn transient_zero_does_not_replay_adapter_history() {
+        let mut prev = PrevNetSnapshot::new();
+        let config = Config::default();
+        let start = Instant::now();
+        let mut monthly = crate::monitor::netstatic::NetStatic::new("unused");
+        let mut read = |seconds, rx| {
+            let rows = [row(5, "Wireless", 0, rx, 100 * seconds)];
+            let values = collect_rows(
+                &rows,
+                &config,
+                &mut prev,
+                start + std::time::Duration::from_secs(seconds),
+            );
+            monthly.update(values[0].delta_up, values[0].delta_down);
+            (values[0].down, values[0].up, values[0].total_down)
+        };
+        assert_eq!(read(0, 1_000_000_000), (0, 0, 1_000_000_000));
+        assert_eq!(read(1, 0), (0, 100, 0));
+        assert_eq!(read(2, 0), (0, 100, 0));
+        assert_eq!(read(3, 1_000_000_100), (0, 100, 1_000_000_100));
+        assert_eq!(read(4, 1_000_000_300), (200, 100, 1_000_000_300));
+        assert_eq!((monthly.tx_bytes, monthly.rx_bytes), (400, 300));
+    }
+
+    #[test]
     fn display_name_truncation_preserves_utf8() {
-        let (buf, len) = fit_name("网卡适配器 Ethernet");
-        assert_eq!(
-            std::str::from_utf8(&buf[..len as usize]).unwrap(),
-            "网卡适配器"
-        );
+        let adapter = NetInfo::new("网卡适配器 Ethernet", 1, 0, 0);
+        assert_eq!(adapter.name(), "网卡适配器");
     }
 
     #[test]
@@ -460,5 +397,40 @@ mod tests {
             !nets.is_empty(),
             "MIB_IF_ROW2 offsets regressed: no named non-filter adapter was collected"
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ReplaySnapshot(Vec<MIB_IF_ROW2>);
+
+#[cfg(test)]
+impl ReplaySnapshot {
+    pub(crate) fn new(counters: &[(u8, u64, u64)]) -> Self {
+        Self(
+            counters
+                .iter()
+                .map(|&(id, tx, rx)| {
+                    // Same native-table layout and collector as GetIfTable2; no device I/O.
+                    let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+                    row.interface_luid = u64::from(id);
+                    for (dst, src) in row.alias.iter_mut().zip(format!("eth{id}").encode_utf16()) {
+                        *dst = src;
+                    }
+                    row.out_octets = tx;
+                    row.in_octets = rx;
+                    row
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn collect(
+        &self,
+        config: &Config,
+        prev: &mut PrevNetSnapshot,
+        now: Instant,
+        wall: SystemTime,
+    ) -> SmallVec<NetInfo, MAX_NETWORKS> {
+        collect_rows_at(&self.0, config, prev, now, || wall)
     }
 }
