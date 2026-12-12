@@ -1,6 +1,8 @@
 name: Security audit
 on:
   push:
+    branches: [main]
+    tags: ['**']
     paths:
       - 'Cargo.lock'
       - '.github/workflows/audit.yml'
