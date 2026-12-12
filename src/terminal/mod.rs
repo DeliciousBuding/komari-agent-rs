@@ -94,6 +94,11 @@ pub trait Terminal: Send {
 /// Minimal WS transport abstraction so the terminal copy loop and protocol
 /// state machine can be tested deterministically without real TLS sockets.
 trait TerminalWs {
+    // Script transport time in tests without changing the shipped clock.
+    #[cfg(test)]
+    fn simulated_now(&self) -> Option<Instant> {
+        None
+    }
     fn set_poll_timeout(&self, timeout: Duration);
     fn read_message(&mut self) -> Result<Option<WsMessage>, WsErr>;
     fn send_text(&mut self, data: &[u8]) -> Result<(), WsErr>;
@@ -317,9 +322,16 @@ impl TerminalSession {
         let mut pty_out = [0u8; 4096];
         let mut last_transport_rx = Instant::now();
         let mut last_ping_tx = Instant::now();
+        #[cfg(test)]
+        if let Some(now) = ws.simulated_now() {
+            last_transport_rx = now;
+            last_ping_tx = now;
+        }
 
         loop {
             let now = Instant::now();
+            #[cfg(test)]
+            let now = ws.simulated_now().unwrap_or(now);
             // 1. Check 30-minute user/PTY idle timeout (not refreshed by keepalives).
             if now.saturating_duration_since(self.last_user_activity) >= self.timings.idle_timeout {
                 let _ = ws.send_text(TERMINATE_FRAME);
@@ -673,8 +685,9 @@ mod tests {
         incoming: VecDeque<Result<Option<WsMessage>, WsErr>>,
         sent_text: Vec<String>,
         sent_binary: Vec<Vec<u8>>,
-        sent_pings: usize,
+        sent_pings: Vec<Instant>,
         sent_pongs: Vec<Vec<u8>>,
+        scripted_time: Option<(Instant, VecDeque<Duration>)>,
         closed: bool,
     }
 
@@ -684,17 +697,47 @@ mod tests {
                 incoming: incoming.into(),
                 sent_text: Vec::new(),
                 sent_binary: Vec::new(),
-                sent_pings: 0,
+                sent_pings: Vec::new(),
                 sent_pongs: Vec::new(),
+                scripted_time: None,
                 closed: false,
             }
+        }
+
+        fn with_poll_advances(steps_ms: &[u64]) -> (Self, Instant) {
+            let start = Instant::now();
+            let deltas = steps_ms
+                .iter()
+                .copied()
+                .map(Duration::from_millis)
+                .collect();
+            (
+                Self {
+                    scripted_time: Some((start, deltas)),
+                    ..Self::new(Vec::new())
+                },
+                start,
+            )
         }
     }
 
     impl TerminalWs for MockWs {
+        fn simulated_now(&self) -> Option<Instant> {
+            self.scripted_time.as_ref().map(|(now, _)| *now)
+        }
+
         fn set_poll_timeout(&self, _timeout: Duration) {}
 
         fn read_message(&mut self) -> Result<Option<WsMessage>, WsErr> {
+            if let Some((now, deltas)) = self.scripted_time.as_mut() {
+                return match deltas.pop_front() {
+                    Some(delta) => {
+                        *now += delta;
+                        Err(WsErr::Io("timed out".into()))
+                    }
+                    None => Ok(None),
+                };
+            }
             match self.incoming.pop_front() {
                 Some(item) => item,
                 None => {
@@ -716,7 +759,8 @@ mod tests {
         }
 
         fn send_ping(&mut self) -> Result<(), WsErr> {
-            self.sent_pings += 1;
+            let now = self.simulated_now().unwrap_or_else(Instant::now);
+            self.sent_pings.push(now);
             Ok(())
         }
 
@@ -955,9 +999,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn transport_read_wait_triggers_half_open_detach() {
-        let pty_state = Arc::new(Mutex::new(MockPtyState::default()));
+    fn transport_test_session() -> TerminalSession {
         let timings = SessionTimings {
             poll_timeout: Duration::from_millis(5),
             idle_timeout: Duration::from_secs(60),
@@ -965,11 +1007,42 @@ mod tests {
             ping_interval: Duration::from_millis(10),
             read_wait: Duration::from_millis(35),
         };
-        let mut session =
-            TerminalSession::from_terminal(Box::new(MockPty(Arc::clone(&pty_state))), timings);
-        let mut ws = MockWs::new(vec![]);
-        let outcome = session.attach_transport(&mut ws).unwrap();
-        assert!(matches!(outcome, AttachOutcome::Detached { .. }));
-        assert!(ws.sent_pings >= 1);
+        TerminalSession::from_terminal(Box::new(MockPty(Arc::default())), timings)
+    }
+
+    #[test]
+    fn transport_sends_ping_at_each_interval_not_before() {
+        let mut session = transport_test_session();
+        let (mut ws, start) = MockWs::with_poll_advances(&[9, 1, 9, 1]);
+        session.attach_transport(&mut ws).unwrap();
+        assert_eq!(
+            ws.sent_pings,
+            [
+                start + Duration::from_millis(10),
+                start + Duration::from_millis(20)
+            ]
+        );
+    }
+
+    #[test]
+    fn transport_read_wait_triggers_half_open_detach() {
+        let schedules: &[&[u64]] = &[&[34, 1, 1], &[35, 1]];
+        for advances in schedules {
+            let mut session = transport_test_session();
+            let (mut ws, start) = MockWs::with_poll_advances(advances);
+            let expected = start + session.timings.read_wait + session.timings.retention;
+            let outcome = session.attach_transport(&mut ws).unwrap();
+            assert!(matches!(
+                outcome,
+                AttachOutcome::Detached { retention_deadline } if retention_deadline == expected
+            ));
+            assert!(ws.closed);
+            // The final step must remain unused: neither early detach nor EOF.
+            assert_eq!(ws.scripted_time.as_ref().unwrap().1.len(), 1);
+            if advances[0] == 35 {
+                // Both deadlines are due after an overrun. Detach, do not ping.
+                assert!(ws.sent_pings.is_empty());
+            }
+        }
     }
 }
