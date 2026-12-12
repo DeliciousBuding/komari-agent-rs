@@ -1,10 +1,10 @@
 // komari-agent-rs: Linux CPU metrics — /proc/stat delta + /proc/cpuinfo parsing.
 #![allow(dead_code)]
 
-use super::usage_from_ticks;
+use super::{CpuIdentity, PrevCpu};
 use crate::arena::ScratchArena;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::sync::OnceLock;
 
 #[derive(Debug)]
@@ -18,49 +18,26 @@ impl From<io::Error> for MetricErr {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PrevCpu {
-    pub total: u64,
-    pub idle: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct CpuInfo<'a> {
-    pub name: &'a str,
-    pub cores: u32,
-    pub physical_cores: u32,
-    pub arch: &'a str,
-    pub usage: f64,
-}
-
-/// Collect CPU metrics: model name, core counts, arch, and usage percentage.
-/// `prev` is updated in-place for delta. Model name and arch are borrowed from
-/// static storage (`OnceLock` / `std::env::consts::ARCH`), so an adversarial
-/// `/proc/cpuinfo` can never exhaust `ScratchArena`.
-pub fn collect_cpu<'a>(
-    _arena: &'a mut ScratchArena,
-    prev: &mut PrevCpu,
-) -> Result<CpuInfo<'a>, MetricErr> {
+/// Sample the native aggregate counters; hardware identity is not needed.
+pub fn sample_usage(prev: &mut PrevCpu) -> Result<f64, MetricErr> {
     // ── /proc/stat: aggregate CPU jiffies → delta usage % ──
-    let stat = fs::read_to_string("/proc/stat")?;
-    let (total, idle) = parse_stat(&stat)?;
+    let (total, idle) = read_aggregate_ticks(fs::File::open("/proc/stat")?)?;
 
-    let usage = usage_from_ticks(prev.total, prev.idle, total, idle);
-    prev.total = total;
-    prev.idle = idle;
+    Ok(prev.observe(total, idle))
+}
 
+pub fn collect_identity(_arena: &mut ScratchArena) -> Result<CpuIdentity<'_>, MetricErr> {
     // ── /proc/cpuinfo: name, logical cores, physical cores ──
     // Static for the process lifetime; reading + parsing it every tick is
     // expensive on many-core hosts. Only a successful read is cached.
     static STATIC_INFO: OnceLock<(String, u32, u32)> = OnceLock::new();
     let (name, cores, physical_cores) =
         cached_cpuinfo(&STATIC_INFO, || fs::read_to_string("/proc/cpuinfo"))?;
-    Ok(CpuInfo {
+    Ok(CpuIdentity {
         name: name.as_str(),
         cores: *cores,
         physical_cores: *physical_cores,
         arch: std::env::consts::ARCH,
-        usage,
     })
 }
 
@@ -73,6 +50,30 @@ fn cached_cpuinfo(
     }
     let parsed = parse_cpuinfo(&read()?);
     Ok(cache.get_or_init(|| parsed))
+}
+
+// The kernel documents the first line as aggregate "cpu" counters.
+// Cap the read so per-CPU and IRQ rows cannot increase userspace buffer size.
+fn read_aggregate_ticks(mut reader: impl Read) -> Result<(u64, u64), MetricErr> {
+    let mut buf = [0; 512];
+    let mut filled = 0;
+    while filled < buf.len() {
+        let count = match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(count) => count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(end) = buf[filled..filled + count].iter().position(|&b| b == b'\n') {
+            let cpu = std::str::from_utf8(&buf[..filled + end]).map_err(io::Error::other)?;
+            return parse_stat(cpu);
+        }
+        filled += count;
+    }
+
+    Err(MetricErr::Parse(
+        "truncated aggregate CPU line in /proc/stat".into(),
+    ))
 }
 
 fn parse_stat(stat: &str) -> Result<(u64, u64), MetricErr> {
@@ -174,8 +175,56 @@ fn arm_core_name(implementer: u32, part: u32) -> String {
 }
 
 #[cfg(test)]
-mod arm_name_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_stat_reads_only_first_complete_line_in_short_chunks() {
+        struct Chunked<'a> {
+            rest: &'a [u8],
+            interrupted: bool,
+        }
+
+        impl Read for Chunked<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                assert!(
+                    !self.rest.is_empty(),
+                    "attempted to read beyond the aggregate line"
+                );
+                let limit = out.len().min(3);
+                self.rest.read(&mut out[..limit])
+            }
+        }
+
+        let line = b"cpu  100 2 5 200 10 0 8 9 1 3\n";
+        let (total, idle) = parse_stat(std::str::from_utf8(line).unwrap()).unwrap();
+        let input = Chunked {
+            rest: line,
+            interrupted: false,
+        };
+        assert_eq!(read_aggregate_ticks(input).unwrap(), (total, idle));
+    }
+
+    #[test]
+    fn cpu_stat_tail_content_does_not_define_usage() {
+        let input = b"cpu  100 2 5 200 10 0 8 9 1 3\ncpu0 \xff\nintr 1000\n";
+        let expected = parse_stat("cpu  100 2 5 200 10 0 8 9 1 3").unwrap();
+        assert_eq!(read_aggregate_ticks(input.as_slice()).unwrap(), expected);
+    }
+
+    #[test]
+    fn cpu_stat_rejects_truncated_and_nonaggregate_prefixes() {
+        assert!(read_aggregate_ticks(b"cpu  100 2 5 200".as_slice()).is_err());
+        assert!(read_aggregate_ticks(b"cpu0 1 2 3 4\ncpu  10 20 30 40\n".as_slice()).is_err());
+        let mut oversized = b"cpu ".to_vec();
+        oversized.extend(std::iter::repeat_n(b'1', 600));
+        oversized.push(b'\n');
+        assert!(read_aggregate_ticks(oversized.as_slice()).is_err());
+    }
 
     #[test]
     fn guest_time_is_not_counted_twice() {

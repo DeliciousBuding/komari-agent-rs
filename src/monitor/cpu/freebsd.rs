@@ -2,9 +2,9 @@
 #![cfg(target_os = "freebsd")]
 #![allow(dead_code)]
 
-use super::usage_from_ticks;
+use super::{CpuIdentity, PrevCpu};
 use crate::arena::ScratchArena;
-use std::io;
+use std::{ffi::CStr, io};
 
 #[derive(Debug)]
 pub enum MetricErr {
@@ -15,21 +15,6 @@ impl From<io::Error> for MetricErr {
     fn from(e: io::Error) -> Self {
         MetricErr::Io(e)
     }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PrevCpu {
-    pub total: u64,
-    pub idle: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct CpuInfo<'a> {
-    pub name: &'a str,
-    pub cores: u32,
-    pub physical_cores: u32,
-    pub arch: &'a str,
-    pub usage: f64,
 }
 
 // ── sysctl FFI (libc) ──────────────────────────────────────────────────────
@@ -49,11 +34,11 @@ unsafe extern "C" {
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
-unsafe fn sysctl_str<'a>(name: &str, buf: &'a mut [u8]) -> Option<&'a str> {
+unsafe fn sysctl_str<'a>(name: &CStr, buf: &'a mut [u8]) -> Option<&'a str> {
     let mut len = buf.len();
     let ret = unsafe {
         sysctlbyname(
-            name.as_ptr(),
+            name.as_ptr().cast(),
             buf.as_mut_ptr(),
             &mut len,
             std::ptr::null(),
@@ -70,12 +55,12 @@ unsafe fn sysctl_str<'a>(name: &str, buf: &'a mut [u8]) -> Option<&'a str> {
     std::str::from_utf8(&buf[..end]).ok()
 }
 
-unsafe fn sysctl_u32(name: &str) -> Option<u32> {
+unsafe fn sysctl_u32(name: &CStr) -> Option<u32> {
     let mut val: u32 = 0;
     let mut len = std::mem::size_of::<u32>();
     let ret = unsafe {
         sysctlbyname(
-            name.as_ptr(),
+            name.as_ptr().cast(),
             (&mut val) as *mut u32 as *mut u8,
             &mut len,
             std::ptr::null(),
@@ -87,24 +72,17 @@ unsafe fn sysctl_u32(name: &str) -> Option<u32> {
 
 // ── collect_cpu ─────────────────────────────────────────────────────────────
 
-/// Collect CPU metrics: model name via `hw.model`, core count via `hw.ncpu`,
-/// and usage percentage via `kern.cp_times` delta.
-///
-/// On FreeBSD, `kern.cp_times` returns an array of `ncpu * CPUSTATES` longs
-/// (8 bytes each on 64-bit).  States are user, nice, sys, intr, idle.
-pub fn collect_cpu<'a>(
-    arena: &'a mut ScratchArena,
-    prev: &mut PrevCpu,
-) -> Result<CpuInfo<'a>, MetricErr> {
+/// Sample aggregate CPU ticks without querying hardware identity.
+pub fn sample_usage(prev: &mut PrevCpu) -> Result<f64, MetricErr> {
     // ── CPU usage via kern.cp_times ──
-    let ncpu = unsafe { sysctl_u32("hw.ncpu") }.unwrap_or(1) as usize;
+    let ncpu = unsafe { sysctl_u32(c"hw.ncpu") }.unwrap_or(1) as usize;
     let slots = ncpu * CPUSTATES; // 5 longs per CPU
 
     let mut len: usize = 0;
     // First call: get required buffer size
     let ret = unsafe {
         sysctlbyname(
-            "kern.cp_times\0".as_ptr(),
+            c"kern.cp_times".as_ptr().cast(),
             std::ptr::null_mut(),
             &mut len,
             std::ptr::null(),
@@ -116,9 +94,10 @@ pub fn collect_cpu<'a>(
 
     if ret == 0 && len >= slots * std::mem::size_of::<u64>() {
         let mut buf: Vec<u64> = vec![0u64; slots];
+        len = slots * std::mem::size_of::<u64>();
         let ret2 = unsafe {
             sysctlbyname(
-                "kern.cp_times\0".as_ptr(),
+                c"kern.cp_times".as_ptr().cast(),
                 buf.as_mut_ptr() as *mut u8,
                 &mut len,
                 std::ptr::null(),
@@ -138,39 +117,28 @@ pub fn collect_cpu<'a>(
                 idle_ticks += buf[base + 4]; // CP_IDLE
             }
 
-            usage = usage_from_ticks(prev.total, prev.idle, total_ticks, idle_ticks);
-
-            prev.total = total_ticks;
-            prev.idle = idle_ticks;
+            usage = prev.observe(total_ticks, idle_ticks);
         }
     }
 
+    Ok(usage)
+}
+
+pub fn collect_identity(arena: &mut ScratchArena) -> Result<CpuIdentity<'_>, MetricErr> {
     // ── CPU name via hw.model ──
     let mut name_buf = [0u8; 256];
-    let cpu_name = unsafe { sysctl_str("hw.model\0", &mut name_buf) }
-        .unwrap_or("Unknown")
-        .to_string();
+    let cpu_name = unsafe { sysctl_str(c"hw.model", &mut name_buf) }.unwrap_or("Unknown");
 
     // ── Core counts: hw.ncpu = logical cores ──
-    let logical_cores = unsafe { sysctl_u32("hw.ncpu\0") }.unwrap_or(1);
+    let logical_cores = unsafe { sysctl_u32(c"hw.ncpu") }.unwrap_or(1);
 
     // FreeBSD doesn't expose hw.physicalcpu — use logical_cores as fallback.
     let physical_cores = logical_cores;
 
-    // Arena-alloc strings (same pattern as Linux/macOS/Windows)
-    let nb = cpu_name.as_bytes();
-    let ab = std::env::consts::ARCH.as_bytes();
-    let buf = arena.alloc_bytes(nb.len() + ab.len());
-    buf[..nb.len()].copy_from_slice(nb);
-    buf[nb.len()..].copy_from_slice(ab);
-    let name_ref = unsafe { std::str::from_utf8_unchecked(&buf[..nb.len()]) };
-    let arch_ref = unsafe { std::str::from_utf8_unchecked(&buf[nb.len()..]) };
-
-    Ok(CpuInfo {
-        name: name_ref,
+    Ok(CpuIdentity {
+        name: arena.alloc_str(cpu_name),
         cores: logical_cores,
         physical_cores,
-        arch: arch_ref,
-        usage,
+        arch: std::env::consts::ARCH,
     })
 }

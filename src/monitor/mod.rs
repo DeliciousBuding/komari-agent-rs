@@ -194,7 +194,7 @@ pub fn generate_report<'a>(
     // Build JSON in a small stack buffer, then copy into the arena.
     // 4096 bytes comfortably holds the full monitoring report (typically 2-3 KB).
     let mut scratch = [0u8; 4096];
-    let mut written = match encode_report(monitor, arena, config, &mut scratch) {
+    let mut written = match encode_report(monitor, config, &mut scratch) {
         Ok(n) => n,
         Err(_) => {
             // On encode failure, return a minimal valid JSON object.
@@ -212,10 +212,6 @@ pub fn generate_report<'a>(
 
     let report = arena.alloc_bytes(written);
     report.copy_from_slice(&scratch[..written]);
-    // Return ONLY the report slice. During encode_report, collect_cpu and
-    // collect_ip allocate CPU name / IP strings into this same arena BEFORE
-    // the report bytes; arena.as_bytes() would prepend those strings and
-    // corrupt the JSON (observed as a server "Invalid JSON" error in production).
     &report[..]
 }
 
@@ -228,31 +224,16 @@ pub fn generate_report<'a>(
 /// and returns the number of bytes written.
 fn encode_report(
     monitor: &mut Monitor,
-    arena: &mut ScratchArena,
     config: &Config,
     buf: &mut [u8],
 ) -> Result<usize, MonitorErr> {
     let mut j = JsonBuf::new(buf);
     let mut message = String::new();
 
-    // ── CPU: /proc/stat delta + /proc/cpuinfo ──
-    let cpu = match cpu::collect_cpu(arena, &mut monitor.prev_cpu) {
-        Ok(info) => info,
-        Err(_e) => {
-            message.push_str("cpu error; ");
-            // Fallback: arena-alloc placeholder strings, usage = 0.001 (Go minimum).
-            let fallback = arena.alloc_bytes(7);
-            fallback.copy_from_slice(b"Unknown");
-            let fallback_str = unsafe { std::str::from_utf8_unchecked(fallback) };
-            cpu::CpuInfo {
-                name: fallback_str,
-                cores: 0,
-                physical_cores: 0,
-                arch: fallback_str,
-                usage: 0.001,
-            }
-        }
-    };
+    let cpu_usage = cpu::sample_usage(&mut monitor.prev_cpu).unwrap_or_else(|_| {
+        message.push_str("cpu error; ");
+        0.001
+    });
 
     // ── Memory + Swap: /proc/meminfo with mode selection ──
     let mem = mem::collect(config);
@@ -368,11 +349,7 @@ fn encode_report(
 
     j.begin_obj()?;
 
-    // CPU
-    j.begin_obj_field(Field::Cpu)?;
-    let cpu_usage = sanitize_percent(cpu.usage).max(0.001);
-    j.f64_field(Field::Usage, cpu_usage)?;
-    j.end_obj()?;
+    write_cpu_usage(&mut j, cpu_usage)?;
 
     // RAM
     let (ram_total, ram_used) = sanitize_used_total(mem.total, mem.used);
@@ -500,6 +477,18 @@ fn compute_netstatic_deltas(
     (up_delta, down_delta)
 }
 
+fn write_cpu_usage(j: &mut JsonBuf, usage: f64) -> Result<(), JsonErr> {
+    j.begin_obj_field(Field::Cpu)?;
+    let usage = sanitize_percent(usage).max(0.001);
+    if usage < 0.1 {
+        // One-decimal encoding would truncate the wire's 0.001 floor to zero.
+        j.f64_precise_field(Field::Usage, usage)?;
+    } else {
+        j.f64_field(Field::Usage, usage)?;
+    }
+    j.end_obj()
+}
+
 fn sanitize_percent(value: f64) -> f64 {
     if value.is_nan() {
         return 0.0;
@@ -517,6 +506,21 @@ fn sanitize_used_total(total: u64, used: u64) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_cpu_wire_is_usage_only_with_existing_minimum() {
+        for (usage, expected) in [
+            (0.0, br#"{"cpu":{"usage":0.001}}"#.as_slice()),
+            (42.5, br#"{"cpu":{"usage":42.5}}"#.as_slice()),
+        ] {
+            let mut buf = [0; 128];
+            let mut j = JsonBuf::new(&mut buf);
+            j.begin_obj().unwrap();
+            write_cpu_usage(&mut j, usage).unwrap();
+            j.end_obj().unwrap();
+            assert_eq!(j.finish(), expected);
+        }
+    }
 
     #[test]
     fn sanitize_percent_bounds_metric_percentages() {

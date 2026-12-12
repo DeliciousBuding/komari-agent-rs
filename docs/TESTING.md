@@ -31,6 +31,14 @@ PR CI checks individual features, runs tests on Linux, Windows and both macOS ar
 
 The subprocess test executable contains an ignored child-process fixture invoked by the parent tests. Its ignored marker is intentional, not a skipped behavior assertion.
 
+## CPU collector microbenchmark
+
+Run `cargo test --release --locked --all-features cpu_hot_path_benchmark -- --ignored --nocapture`
+on the same host and compiler for both revisions. The test warms the native collector
+and reports median/P90 of 11 batches, plus per-sample scratch bytes. Use identical
+release profile overrides if comparing revisions. This is collector timing, not
+full-agent CPU or dashboard latency.
+
 ## TLS fixtures
 
 [Fixture sources and generation](../tests/fixtures/tls/README.md) describe public SPKI provenance and synthetic certificates. Tests use a fixed validation time, contain no private keys and assert the exact distrust error. An independent old-library control demonstrates the regression; generic self-signed rejection does not establish explicit public-key distrust.
